@@ -1,0 +1,446 @@
+from __future__ import annotations
+
+from typing import Any, Literal, Optional
+from pydantic import BaseModel, Field
+
+
+IncidentCategory = Literal["dual_impact", "cloud_leak", "churn_risk"]
+SeverityLevel = Literal["critical", "high", "medium", "low"]
+IncidentStatus = Literal["active", "acknowledged", "mitigated", "resolved"]
+DataSourceBadge = Literal["REAL GITHUB", "REAL API STREAM", "REAL POSTGRES", "SANDBOX SIM"]
+DataMode = Literal["LIVE_REAL_SOURCES", "DEMO_SANDBOX"]
+ScenarioType = Literal[
+    "unindexed_sql_deploy",
+    "rogue_autoscaler_loop",
+    "s3_egress_leak",
+    "enterprise_webhook_stall",
+]
+
+
+class EvidenceDeployment(BaseModel):
+    commit_sha: str
+    timestamp: str
+    author: str
+    repo: str
+    service_name: str
+    pr_title: str
+    diff_summary: str
+    changed_files: list[str]
+    code_snippet: str
+    temporal_delta_minutes: float
+
+
+class DeploymentMarker(BaseModel):
+    commit_sha: str
+    timestamp: str
+    service_name: str
+    pr_title: str
+    author: str
+    data_source: DataSourceBadge = "SANDBOX SIM"
+
+
+class EvidenceLog(BaseModel):
+    log_id: str
+    timestamp: str
+    service_name: str
+    tenant_id: Optional[str] = None
+    tenant_name: Optional[str] = None
+    query_fingerprint: str
+    execution_time_ms: float
+    rows_scanned: int
+    error_code: Optional[str] = None
+    endpoint: str
+    stack_hint: str
+
+
+class CloudSignal(BaseModel):
+    service_name: str
+    resource_id: str
+    baseline_hourly_cost: float
+    current_hourly_cost: float
+    excess_hourly_cost: float
+    z_score: float
+    projected_30d_burn: float
+    peak_timestamp: str
+    cpu_pct: float
+
+
+class TenantSignal(BaseModel):
+    tenant_id: str
+    tenant_name: str
+    tier: str
+    arr_usd: float
+    baseline_error_rate: float
+    current_error_rate: float
+    baseline_p95_ms: float
+    current_p95_ms: float
+    baseline_requests: float
+    current_requests: float
+    z_score: float
+    anomaly_type: Literal["error_spike", "latency_spike", "usage_drop"]
+    arr_at_risk: float
+    peak_timestamp: str
+
+
+class EvidenceLineage(BaseModel):
+    detection_method: str
+    confidence_score: float
+    anomaly_window_start: str
+    anomaly_window_end: str
+    correlated_deployment: Optional[EvidenceDeployment] = None
+    sql_api_logs: list[EvidenceLog] = Field(default_factory=list)
+    math_breakdown: dict[str, Any] = Field(default_factory=dict)
+
+
+class CsmOutreachDraft(BaseModel):
+    recipient_tenant: str
+    recipient_tier: str
+    arr_usd: float
+    subject: str
+    body: str
+    urgency: Literal["immediate", "high", "standard"]
+
+
+class RemediationAction(BaseModel):
+    synthesis_mode: Literal["llm", "deterministic_fallback"]
+    summary: str
+    fix_type: Literal["sql", "terraform", "code", "mixed"]
+    fix_title: str
+    fix_language: str
+    fix_diff: str
+    csm_outreach: Optional[CsmOutreachDraft] = None
+    estimated_recovery_usd: float
+
+
+class Incident(BaseModel):
+    id: str
+    title: str
+    category: IncidentCategory
+    severity: SeverityLevel
+    status: IncidentStatus
+    data_source: DataSourceBadge = "SANDBOX SIM"
+    detected_at: str
+    service_name: str
+    projected_30d_burn: float
+    arr_at_risk: float
+    total_exposure_usd: float
+    cloud_signals: list[CloudSignal] = Field(default_factory=list)
+    tenant_signals: list[TenantSignal] = Field(default_factory=list)
+    evidence: EvidenceLineage
+    remediation: Optional[RemediationAction] = None
+
+
+class KpiSummary(BaseModel):
+    daily_cloud_burn_usd: float
+    baseline_daily_burn_usd: float
+    burn_delta_pct: float
+    arr_at_risk_usd: float
+    at_risk_accounts_count: int = 0
+    active_incidents_count: int
+    critical_incidents_count: int
+    margin_protected_usd: float
+    net_margin_health_pct: float
+
+
+class TelemetryPoint(BaseModel):
+    timestamp: str
+    total_cloud_cost_usd: float
+    baseline_cloud_cost_usd: float
+    avg_tenant_health_score: float
+    avg_error_rate_pct: float
+    avg_p95_latency_ms: float
+    is_anomaly: bool
+    anomaly_services: list[str] = Field(default_factory=list)
+
+
+class TenantSummary(BaseModel):
+    tenant_id: str
+    tenant_name: str
+    tier: str
+    arr_usd: float
+    health_score: float
+    current_error_rate_pct: float
+    current_p95_ms: float
+    seat_utilization_pct: float
+    status: Literal["healthy", "degraded", "at_risk"]
+
+
+class ServiceSummary(BaseModel):
+    service_name: str
+    resource_id: str
+    current_hourly_cost_usd: float
+    baseline_hourly_cost_usd: float
+    delta_pct: float
+    cpu_pct: float
+    status: Literal["nominal", "elevated", "leaking"]
+
+
+class StreamStatus(BaseModel):
+    active: bool = False
+    interval_seconds: int = 3
+    tick_count: int = 0
+    detector_latency_ms: float = 0.0
+    last_tick_at: Optional[str] = None
+
+
+class StreamEvent(BaseModel):
+    event_id: str
+    timestamp: str
+    source: Literal["stream_worker", "webhook_ingest", "simulator", "github_webhook", "batch_sdk"]
+    data_source: DataSourceBadge = "SANDBOX SIM"
+    service: str
+    tenant_id: Optional[str] = None
+    tenant_name: Optional[str] = None
+    hourly_cost_usd: float
+    latency_ms: float
+    status_code: int
+    sql_query: Optional[str] = None
+    z_score: float = 0.0
+    triggered_incident_id: Optional[str] = None
+
+
+class ConnectorInfo(BaseModel):
+    connector_id: str
+    label: str
+    data_source: DataSourceBadge
+    connected: bool
+    last_event_at: Optional[str] = None
+    events_count: int = 0
+    details: str = ""
+
+
+class DashboardResponse(BaseModel):
+    data_mode: DataMode = "DEMO_SANDBOX"
+    kpis: KpiSummary
+    timeseries: list[TelemetryPoint]
+    incidents: list[Incident]
+    tenants: list[TenantSummary]
+    services: list[ServiceSummary]
+    deployments: list[DeploymentMarker] = Field(default_factory=list)
+    recent_stream_events: list[StreamEvent] = Field(default_factory=list)
+    connectors: list[ConnectorInfo] = Field(default_factory=list)
+    stream_status: StreamStatus = Field(default_factory=StreamStatus)
+    generated_at: str
+
+
+class SimulateRequest(BaseModel):
+    scenario: ScenarioType
+    target_tenant_id: Optional[str] = None
+    severity_multiplier: float = Field(default=1.0, ge=0.5, le=3.0)
+
+
+class SimulateResponse(BaseModel):
+    status: str
+    scenario: ScenarioType
+    injected_at: str
+    message: str
+    dashboard: DashboardResponse
+
+
+class ActionUpdateRequest(BaseModel):
+    status: IncidentStatus
+
+
+class ActionUpdateResponse(BaseModel):
+    incident_id: str
+    status: IncidentStatus
+    margin_protected_usd: float
+    message: str
+
+
+class StreamToggleRequest(BaseModel):
+    enabled: Optional[bool] = None
+
+
+class StreamToggleResponse(BaseModel):
+    stream_active: bool
+    interval_seconds: int
+    tick_count: int
+    message: str
+
+
+class StaticFinding(BaseModel):
+    rule_id: str
+    severity: SeverityLevel
+    title: str
+    explanation: str
+    matched_pattern: str
+    remediation_hint: str
+
+
+class AnalyzeRequest(BaseModel):
+    sql_query: Optional[str] = None
+    code_diff: Optional[str] = None
+
+
+class AnalyzeResponse(BaseModel):
+    risk_score: int
+    static_findings: list[StaticFinding]
+    analyzer_latency_ms: float
+
+
+class IngestPayload(BaseModel):
+    service: str = "aws-rds-prod"
+    hourly_cost_usd: Optional[float] = None
+    sql_query: Optional[str] = None
+    latency_ms: float = 180.0
+    status_code: int = 200
+    tenant_id: Optional[str] = None
+    commit_sha: Optional[str] = None
+    code_diff: Optional[str] = None
+
+
+class IngestResponse(BaseModel):
+    status: str
+    event_id: str
+    timestamp: str
+    static_findings: list[StaticFinding]
+    risk_score: int
+    z_score_cloud: float
+    z_score_tenant: float
+    triggered_incidents: list[Incident]
+    detector_latency_ms: float
+    dashboard: DashboardResponse
+
+
+class BenchmarkScenarioResult(BaseModel):
+    scenario_id: str
+    name: str
+    expected_positive: bool
+    expected_category: str
+    predicted_positive: bool
+    predicted_category: str
+    expected_commit: Optional[str] = None
+    attributed_commit: Optional[str] = None
+    attribution_correct: bool
+    outcome: Literal["TP", "FP", "TN", "FN"]
+    latency_ms: float
+
+
+class BenchmarkResponse(BaseModel):
+    total_scenarios: int
+    tp: int
+    fp: int
+    tn: int
+    fn: int
+    precision: float
+    recall: float
+    f1_score: float
+    attribution_accuracy: float
+    avg_latency_ms: float
+    results: list[BenchmarkScenarioResult]
+    ran_at: str
+
+
+class GitHubScanRequest(BaseModel):
+    repo: str
+    max_commits: int = Field(default=10, ge=1, le=20)
+
+
+class GitHubCommitFinding(BaseModel):
+    sha: str
+    short_sha: str
+    author: str
+    timestamp: str
+    message: str
+    html_url: str
+    files_changed: list[str]
+    patch_preview: str
+    risk_score: int
+    findings: list[StaticFinding] = Field(default_factory=list)
+
+
+class GitHubScanResponse(BaseModel):
+    repo: str
+    scanned_commits_count: int
+    flagged_commits_count: int
+    commits: list[GitHubCommitFinding]
+    scan_latency_ms: float
+    source: str = "GitHub Public REST API"
+
+
+class CsvIngestRequest(BaseModel):
+    csv_content: str
+    filename: Optional[str] = "telemetry_upload.csv"
+
+
+class CsvIngestResponse(BaseModel):
+    status: str
+    filename: str
+    rows_parsed: int
+    static_findings: list[StaticFinding]
+    triggered_incidents: list[Incident]
+    dashboard: DashboardResponse
+
+
+class DataModeRequest(BaseModel):
+    data_mode: DataMode
+
+
+class DataModeResponse(BaseModel):
+    data_mode: DataMode
+    message: str
+
+
+class GitHubSyncRequest(BaseModel):
+    repo: str
+    max_commits: int = Field(default=10, ge=1, le=20)
+    target_service: str = "aws-rds-prod"
+
+
+class GitHubSyncResponse(BaseModel):
+    status: str
+    repo: str
+    synced_commits_count: int
+    flagged_commits_count: int
+    commits: list[GitHubCommitFinding]
+    triggered_incidents: list[Incident]
+    scan_latency_ms: float
+    dashboard: DashboardResponse
+
+
+class GitHubWebhookResponse(BaseModel):
+    status: str
+    repo: str
+    commits_processed: int
+    flagged_commits_count: int
+    triggered_incidents: list[Incident]
+
+
+class ApiRequestLogItem(BaseModel):
+    timestamp: Optional[str] = None
+    tenant_id: str
+    tenant_name: Optional[str] = None
+    arr_usd: Optional[float] = None
+    tier: Optional[str] = "Enterprise"
+    endpoint: str = "/api/v1/query"
+    status_code: int = 200
+    latency_ms: float = 180.0
+    sql_query: Optional[str] = None
+    rows_scanned: int = 100
+    service: str = "aws-rds-prod"
+
+
+class InfraMetricItem(BaseModel):
+    timestamp: Optional[str] = None
+    service: str = "aws-rds-prod"
+    hourly_cost_usd: float
+    cpu_pct: float = 45.0
+    memory_pct: float = 52.0
+
+
+class BatchIngestRequest(BaseModel):
+    api_logs: list[ApiRequestLogItem] = Field(default_factory=list)
+    infra_metrics: list[InfraMetricItem] = Field(default_factory=list)
+    source_label: Optional[DataSourceBadge] = None
+
+
+class BatchIngestResponse(BaseModel):
+    status: str
+    api_logs_processed: int
+    infra_metrics_processed: int
+    data_source: DataSourceBadge
+    static_findings: list[StaticFinding]
+    triggered_incidents: list[Incident]
+    detector_latency_ms: float
+    dashboard: DashboardResponse

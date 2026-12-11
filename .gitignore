@@ -1,0 +1,31 @@
+# Environment & Secret Files
+.env
+.env.local
+.env.*.local
+
+# Local Databases & Logs
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+
+# Python Artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# Node / Next.js Artifacts
+node_modules/
+.next/
+out/
+dist/
+next-env.d.ts
+
+# OS / IDE Files
+.DS_Store
+Thumbs.db
