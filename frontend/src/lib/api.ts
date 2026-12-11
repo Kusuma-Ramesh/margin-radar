@@ -392,6 +392,17 @@ export interface GitHubStatusResponse {
   last_error: string | null;
 }
 
+export interface LiveProbeResponse {
+  status: string;
+  db_query_ms: number;
+  github_api_ms: number;
+  github_status_code: number;
+  repo: string;
+  events_recorded: number;
+  message: string;
+  dashboard: DashboardResponse;
+}
+
 export const API_BASE =
   process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://localhost:8000";
 
@@ -556,6 +567,12 @@ export function disconnectPostgres(): Promise<PostgresStatusResponse> {
 
 export function fetchPostgresStatus(): Promise<PostgresStatusResponse> {
   return requestJson<PostgresStatusResponse>("/api/connectors/postgres/status");
+}
+
+export function triggerLiveProbe(): Promise<LiveProbeResponse> {
+  return requestJson<LiveProbeResponse>("/api/connectors/live-probe", {
+    method: "POST",
+  });
 }
 
 export function formatCurrency(value: number, compact = false): string {

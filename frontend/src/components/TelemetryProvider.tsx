@@ -19,6 +19,7 @@ import {
   simulateScenario,
   switchDataMode,
   toggleLiveStream,
+  triggerLiveProbe,
   updateIncidentStatus,
 } from "@/lib/api";
 
@@ -33,6 +34,8 @@ interface TelemetryContextValue {
   toggleStream: () => Promise<void>;
   setDataMode: (mode: DataMode) => Promise<void>;
   applyDashboard: (next: DashboardResponse) => void;
+  runLiveProbe: () => Promise<void>;
+  isProbing: boolean;
   injectPreset: (
     scenario: ScenarioType,
     targetTenantId?: string | null,
@@ -59,6 +62,7 @@ export function TelemetryProvider({ children }: { children: React.ReactNode }) {
   const [busyIncidentId, setBusyIncidentId] = useState<string | null>(null);
   const [isInjecting, setIsInjecting] = useState(false);
   const [isResetting, setIsResetting] = useState(false);
+  const [isProbing, setIsProbing] = useState(false);
   const [selectedIncidentId, setSelectedIncidentId] = useState<string | null>(null);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
 
@@ -202,6 +206,19 @@ export function TelemetryProvider({ children }: { children: React.ReactNode }) {
     setData(next);
   }, []);
 
+  const runLiveProbe = useCallback(async () => {
+    setIsProbing(true);
+    try {
+      const res = await triggerLiveProbe();
+      setData(res.dashboard);
+      showToast(res.message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Live probe failed");
+    } finally {
+      setIsProbing(false);
+    }
+  }, [showToast]);
+
   return (
     <TelemetryContext.Provider
       value={{
@@ -215,6 +232,8 @@ export function TelemetryProvider({ children }: { children: React.ReactNode }) {
         toggleStream,
         setDataMode,
         applyDashboard,
+        runLiveProbe,
+        isProbing,
         injectPreset,
         resetDemo,
         updateIncident,

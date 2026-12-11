@@ -68,7 +68,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [connectModalOpen, setConnectModalOpen] = useState(false);
 
   const streamActive = data?.stream_status?.active ?? true;
-  const dataMode = data?.data_mode ?? "DEMO_SANDBOX";
+  const dataMode = data?.data_mode ?? "LIVE_REAL_SOURCES";
   const latencyMs = data?.stream_status?.detector_latency_ms ?? 0;
   const pageTitle = PAGE_TITLES[pathname] ?? "Command Center";
 

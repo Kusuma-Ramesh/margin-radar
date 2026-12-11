@@ -374,12 +374,23 @@ class CsvIngestResponse(BaseModel):
 
 
 class DataModeRequest(BaseModel):
-    data_mode: DataMode
+    data_mode: Literal["LIVE_REAL_SOURCES", "LIVE_REAL", "DEMO_SANDBOX"]
 
 
 class DataModeResponse(BaseModel):
     data_mode: DataMode
     message: str
+
+
+class LiveProbeResponse(BaseModel):
+    status: str
+    db_query_ms: float
+    github_api_ms: float
+    github_status_code: int
+    repo: str
+    events_recorded: int
+    message: str
+    dashboard: DashboardResponse
 
 
 class GitHubSyncRequest(BaseModel):

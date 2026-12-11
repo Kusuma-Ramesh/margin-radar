@@ -119,7 +119,12 @@ MarginRadar can run against real live data sources alongside (or instead of) the
 2. **Real PostgreSQL `pg_stat_statements` Poller (10s) & GitHub 30s Poller:**
    - Open [http://localhost:3000/integrations](http://localhost:3000/integrations), connect any PostgreSQL/Neon/Supabase DSN or public GitHub `owner/repo`, and switch the top header mode toggle to **`LIVE_REAL`**.
 
-### 4. Run Backend Tests
+### 4. Deploy Publicly on Render + Vercel (`LIVE_REAL` Mode)
+
+- **Backend (Render):** Use the included [render.yaml](render.yaml) blueprint (`DEFAULT_MODE=LIVE_REAL`, `DEFAULT_GITHUB_REPO=Kusuma-Ramesh/margin-radar`). Add optional `GITHUB_TOKEN`, `GITHUB_WEBHOOK_SECRET`, or `GEMINI_API_KEY` in the Render dashboard.
+- **Frontend (Vercel):** Import the repository with **Root Directory** set to `frontend` and set `NEXT_PUBLIC_API_URL` (defaulted in [frontend/.env.production](frontend/.env.production)) to your Render service URL.
+
+### 5. Run Backend Tests
 
 ```bash
 cd backend

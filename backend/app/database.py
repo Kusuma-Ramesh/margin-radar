@@ -30,6 +30,13 @@ def get_connection(db_path: str | None = None) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def get_default_data_mode() -> str:
+    raw = os.environ.get("DEFAULT_MODE", "LIVE_REAL").strip().upper()
+    if raw == "DEMO_SANDBOX":
+        return "DEMO_SANDBOX"
+    return "LIVE_REAL_SOURCES"
+
+
 def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
     cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
     if column not in cols:
@@ -183,7 +190,8 @@ def init_db(db_path: str | None = None) -> None:
             ],
         )
         conn.execute(
-            "INSERT OR IGNORE INTO app_settings (key, value) VALUES ('data_mode', 'DEMO_SANDBOX')"
+            "INSERT OR IGNORE INTO app_settings (key, value) VALUES ('data_mode', ?)",
+            (get_default_data_mode(),),
         )
 
 

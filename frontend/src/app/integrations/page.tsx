@@ -91,7 +91,7 @@ export default function IntegrationsPage() {
     return () => clearInterval(timer);
   }, [loadStatuses, data?.stream_status?.tick_count]);
 
-  const dataMode = data?.data_mode ?? "DEMO_SANDBOX";
+  const dataMode = data?.data_mode ?? "LIVE_REAL_SOURCES";
   const connectors = data?.connectors ?? [];
   const apiConnector = connectors.find((c) => c.connector_id === "api_stream");
   const webhookUrl = `${API_BASE}/api/webhooks/github`;

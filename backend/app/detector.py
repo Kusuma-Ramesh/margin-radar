@@ -12,7 +12,7 @@ from typing import Any, Optional
 import numpy as np
 import pandas as pd
 
-from .database import get_connection
+from .database import get_connection, get_default_data_mode
 from .schemas import (
     AnalyzeResponse,
     BenchmarkResponse,
@@ -75,20 +75,23 @@ def get_data_mode(db_path: str | None = None) -> DataMode:
         row = conn.execute(
             "SELECT value FROM app_settings WHERE key = 'data_mode'"
         ).fetchone()
-    val = str(row["value"]) if row else "DEMO_SANDBOX"
-    return "LIVE_REAL_SOURCES" if val == "LIVE_REAL_SOURCES" else "DEMO_SANDBOX"
+    val = str(row["value"]).strip().upper() if row else get_default_data_mode()
+    if val == "DEMO_SANDBOX":
+        return "DEMO_SANDBOX"
+    return "LIVE_REAL_SOURCES"
 
 
-def set_data_mode(mode: DataMode, db_path: str | None = None) -> DataMode:
+def set_data_mode(mode: str, db_path: str | None = None) -> DataMode:
+    normalized: DataMode = "DEMO_SANDBOX" if mode.strip().upper() == "DEMO_SANDBOX" else "LIVE_REAL_SOURCES"
     with get_connection(db_path) as conn:
         conn.execute(
             """
             INSERT INTO app_settings (key, value) VALUES ('data_mode', ?)
             ON CONFLICT(key) DO UPDATE SET value = excluded.value
             """,
-            (mode,),
+            (normalized,),
         )
-    return mode
+    return normalized
 
 
 def _normalize_source(raw: Optional[str]) -> DataSourceBadge:

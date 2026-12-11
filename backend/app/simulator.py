@@ -136,7 +136,7 @@ def seed_telemetry(
     db_path: str | None = None,
     end_time: Optional[datetime] = None,
     hours: int = 336,
-    include_default_incidents: bool = True,
+    include_default_incidents: bool = False,
     seed: int = 42,
 ) -> None:
     init_db(db_path)
@@ -398,88 +398,88 @@ def seed_telemetry(
             log_rows,
         )
 
-        # Seed initial stream events for /stream visibility
-        seed_events = [
-            (
-                "evt_seed_01",
-                _iso(anchor - timedelta(seconds=18)),
-                "stream_worker",
-                "aws-eks-workers",
-                "ten_stark",
-                "Stark Logistics",
-                57.40,
-                162.4,
-                200,
-                "SELECT id, status FROM shipments WHERE tenant_id = ? LIMIT 50",
-                0.24,
-                None,
-            ),
-            (
-                "evt_seed_02",
-                _iso(anchor - timedelta(seconds=15)),
-                "stream_worker",
-                "aws-s3-egress",
-                "ten_initech",
-                "Initech Health",
-                16.85,
-                29.1,
-                200,
-                "GET s3://s3-analytics-export-bucket/daily/part-001.parquet",
-                0.18,
-                None,
-            ),
-            (
-                "evt_seed_03",
-                _iso(anchor - timedelta(seconds=12)),
-                "stream_worker",
-                "ai-inference-gpu",
-                "ten_umbrella",
-                "Umbrella Bio",
-                148.20 if include_default_incidents else 65.10,
-                685.4 if include_default_incidents else 204.0,
-                200,
-                "POST /v1/embeddings [model=bge-large-en-v1.5, cache_hit=false]" if include_default_incidents else "POST /v1/embeddings [cache_hit=true]",
-                7.92 if include_default_incidents else 0.31,
-                None,
-            ),
-            (
-                "evt_seed_04",
-                _iso(anchor - timedelta(seconds=9)),
-                "stream_worker",
-                "aws-eks-workers",
-                "ten_globex",
-                "Globex Financial",
-                58.12,
-                965.0 if include_default_incidents else 174.0,
-                401 if include_default_incidents else 200,
-                "POST /oauth2/token/introspect [idp=globex-okta-saml]",
-                4.85 if include_default_incidents else 0.19,
-                None,
-            ),
-            (
-                "evt_seed_05",
-                _iso(anchor - timedelta(seconds=6)),
-                "stream_worker",
-                "aws-rds-prod",
-                "ten_acme",
-                "Acme Corp",
-                181.40 if include_default_incidents else 43.20,
-                4120.5 if include_default_incidents else 41.8,
-                504 if include_default_incidents else 200,
-                "SELECT id, tenant_id, amount_cents FROM ledger_entries WHERE tenant_id = ? AND DATE_TRUNC('month', created_at) = ?",
-                14.20 if include_default_incidents else 0.12,
-                None,
-            ),
-        ]
-        conn.executemany(
-            """
-            INSERT INTO stream_events (
-                event_id, timestamp, source, service, tenant_id, tenant_name,
-                hourly_cost_usd, latency_ms, status_code, sql_query, z_score, triggered_incident_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            seed_events,
-        )
+        if include_default_incidents:
+            seed_events = [
+                (
+                    "evt_seed_01",
+                    _iso(anchor - timedelta(seconds=18)),
+                    "stream_worker",
+                    "aws-eks-workers",
+                    "ten_stark",
+                    "Stark Logistics",
+                    57.40,
+                    162.4,
+                    200,
+                    "SELECT id, status FROM shipments WHERE tenant_id = ? LIMIT 50",
+                    0.24,
+                    None,
+                ),
+                (
+                    "evt_seed_02",
+                    _iso(anchor - timedelta(seconds=15)),
+                    "stream_worker",
+                    "aws-s3-egress",
+                    "ten_initech",
+                    "Initech Health",
+                    16.85,
+                    29.1,
+                    200,
+                    "GET s3://s3-analytics-export-bucket/daily/part-001.parquet",
+                    0.18,
+                    None,
+                ),
+                (
+                    "evt_seed_03",
+                    _iso(anchor - timedelta(seconds=12)),
+                    "stream_worker",
+                    "ai-inference-gpu",
+                    "ten_umbrella",
+                    "Umbrella Bio",
+                    148.20,
+                    685.4,
+                    200,
+                    "POST /v1/embeddings [model=bge-large-en-v1.5, cache_hit=false]",
+                    7.92,
+                    None,
+                ),
+                (
+                    "evt_seed_04",
+                    _iso(anchor - timedelta(seconds=9)),
+                    "stream_worker",
+                    "aws-eks-workers",
+                    "ten_globex",
+                    "Globex Financial",
+                    58.12,
+                    965.0,
+                    401,
+                    "POST /oauth2/token/introspect [idp=globex-okta-saml]",
+                    4.85,
+                    None,
+                ),
+                (
+                    "evt_seed_05",
+                    _iso(anchor - timedelta(seconds=6)),
+                    "stream_worker",
+                    "aws-rds-prod",
+                    "ten_acme",
+                    "Acme Corp",
+                    181.40,
+                    4120.5,
+                    504,
+                    "SELECT id, tenant_id, amount_cents FROM ledger_entries WHERE tenant_id = ? AND DATE_TRUNC('month', created_at) = ?",
+                    14.20,
+                    None,
+                ),
+            ]
+            conn.executemany(
+                """
+                INSERT INTO stream_events (
+                    event_id, timestamp, source, service, tenant_id, tenant_name,
+                    hourly_cost_usd, latency_ms, status_code, sql_query, z_score, triggered_incident_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                seed_events,
+            )
 
 
 def inject_live_scenario(

@@ -23,6 +23,7 @@ from app.database import init_db
 from app.detector import detect_and_correlate
 from app.github_scanner import normalize_github_repo
 from app.main import (
+    _execute_real_db_probe,
     analyze_payload,
     app,
     benchmark_endpoint,
@@ -184,6 +185,7 @@ def test_rogue_autoscaler_and_webhook_stall_isolated_detection(temp_db: str) -> 
 
 def test_fastapi_routes_simulate_and_action_lifecycle(temp_db: str) -> None:
     seed_telemetry(db_path=temp_db, include_default_incidents=True)
+    switch_data_mode(DataModeRequest(data_mode="DEMO_SANDBOX"))
 
     # Verify OpenAPI schema & expected routes exist
     openapi = app.openapi()
@@ -198,6 +200,7 @@ def test_fastapi_routes_simulate_and_action_lifecycle(temp_db: str) -> None:
     assert "/api/simulate" in openapi["paths"]
     assert "/api/incidents/{incident_id}/action" in openapi["paths"]
     assert "/api/reset" in openapi["paths"]
+    assert "/api/connectors/live-probe" in openapi["paths"]
 
     health = health_check()
     assert health["status"] == "ok"
@@ -244,7 +247,8 @@ def test_stream_toggle_live_tick_and_webhook_ingest(temp_db: str) -> None:
     t2 = toggle_stream(StreamToggleRequest(enabled=True))
     assert t2.stream_active is True
 
-    # Emit live tick and confirm stream_events & timeseries advance
+    # Live simulated ticks are visible when in DEMO_SANDBOX mode
+    switch_data_mode(DataModeRequest(data_mode="DEMO_SANDBOX"))
     tick_meta = emit_live_tick(db_path=temp_db, tick_index=0)
     assert tick_meta["event_id"].startswith("evt_")
     events = get_stream_events(limit=10)
@@ -299,6 +303,7 @@ def test_benchmark_suite_20_scenarios(temp_db: str) -> None:
 
 def test_live_ticks_preserve_incidents_and_kpi_consistency(temp_db: str) -> None:
     seed_telemetry(db_path=temp_db, include_default_incidents=True)
+    switch_data_mode(DataModeRequest(data_mode="DEMO_SANDBOX"))
     initial = get_overview()
     assert initial.kpis.active_incidents_count == 3
     assert initial.kpis.at_risk_accounts_count == sum(
@@ -498,3 +503,27 @@ def test_postgres_collector_pg_stat_statements_and_github_incremental_filter(tem
     pg_incidents = [inc for inc in ov.incidents if inc.data_source == "REAL_POSTGRES"]
     assert len(pg_incidents) >= 1
     assert pg_incidents[0].projected_30d_burn > 0
+
+
+def test_live_real_default_mode_and_live_probe(temp_db: str) -> None:
+    # Default startup mode must be LIVE_REAL_SOURCES with zero fake SANDBOX_SIM incidents
+    ov = get_overview()
+    assert ov.data_mode == "LIVE_REAL_SOURCES"
+    assert ov.incidents == []
+    assert ov.recent_stream_events == []
+
+    # Real DB probe measures genuine query execution latency & row counts
+    db_ms, rows_scanned, avg_cost = _execute_real_db_probe()
+    assert db_ms >= 0.0
+    assert rows_scanned > 0
+    assert avg_cost > 0.0
+
+    # Manual simulate switches to DEMO_SANDBOX, and reset returns cleanly to LIVE_REAL_SOURCES
+    simulate_incident(SimulateRequest(scenario="rogue_autoscaler_loop"))
+    demo_ov = get_overview()
+    assert demo_ov.data_mode == "DEMO_SANDBOX"
+    assert len(demo_ov.incidents) >= 1
+
+    rst_ov = reset_environment()
+    assert rst_ov.data_mode == "LIVE_REAL_SOURCES"
+    assert rst_ov.incidents == []
