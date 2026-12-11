@@ -955,7 +955,7 @@ def ingest_external_telemetry(
         queries = int(svc_def["base_queries"] * (2.6 if is_high_cost else 1.0))
         lat = float(payload.latency_ms)
         cloud_inj = 1 if (is_high_cost or payload.status_code >= 500 or payload.latency_ms >= 800) else 0
-        src_badge = "REAL POSTGRES" if payload.sql_query else "REAL API STREAM"
+        src_badge = "REAL_POSTGRES" if payload.sql_query else "REAL_API_STREAM"
 
         # Update last 2 hours for deterministic multi-hour signal persistence
         window_ts = [

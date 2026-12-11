@@ -10,9 +10,14 @@ from pathlib import Path
 import pytest
 
 from app.connectors.github_connector import (
+    filter_new_commits_since,
     parse_github_push_payload_sync,
     persist_real_github_commits,
     verify_github_signature,
+)
+from app.connectors.postgres_collector import (
+    evaluate_pg_stat_rows,
+    mask_postgres_url,
 )
 from app.database import init_db
 from app.detector import detect_and_correlate
@@ -419,22 +424,77 @@ def test_real_github_connector_batch_ingest_and_data_mode_switcher(temp_db: str)
     assert batch_res.status == "ingested"
     assert batch_res.api_logs_processed == 1
     assert batch_res.infra_metrics_processed == 1
-    assert batch_res.data_source == "REAL POSTGRES"
+    assert batch_res.data_source == "REAL_POSTGRES"
     assert len(batch_res.static_findings) >= 2
     assert len(batch_res.triggered_incidents) >= 1
 
-    # 5. Verify LIVE_REAL_SOURCES hides SANDBOX SIM items while preserving REAL GITHUB & REAL POSTGRES
+    # 5. Verify LIVE_REAL_SOURCES hides SANDBOX_SIM items while preserving REAL_GITHUB & REAL_POSTGRES
     mode_res = switch_data_mode(DataModeRequest(data_mode="LIVE_REAL_SOURCES"))
     assert mode_res.data_mode == "LIVE_REAL_SOURCES"
     live_ov = get_overview()
     assert live_ov.data_mode == "LIVE_REAL_SOURCES"
-    assert all(inc.data_source != "SANDBOX SIM" for inc in live_ov.incidents)
+    assert all(inc.data_source != "SANDBOX_SIM" for inc in live_ov.incidents)
     sources = {inc.data_source for inc in live_ov.incidents}
-    assert "REAL GITHUB" in sources
-    assert "REAL POSTGRES" in sources
+    assert "REAL_GITHUB" in sources
+    assert "REAL_POSTGRES" in sources
 
     # Switch back to DEMO_SANDBOX
     switch_data_mode(DataModeRequest(data_mode="DEMO_SANDBOX"))
     demo_ov = get_overview()
     assert demo_ov.data_mode == "DEMO_SANDBOX"
-    assert any(inc.data_source == "SANDBOX SIM" for inc in demo_ov.incidents)
+    assert any(inc.data_source == "SANDBOX_SIM" for inc in demo_ov.incidents)
+
+
+def test_postgres_collector_pg_stat_statements_and_github_incremental_filter(temp_db: str) -> None:
+    seed_telemetry(db_path=temp_db, include_default_incidents=False)
+
+    # Verify new connector routes are registered
+    openapi = app.openapi()
+    assert "/api/connectors/postgres/connect" in openapi["paths"]
+    assert "/api/connectors/postgres/status" in openapi["paths"]
+    assert "/api/connectors/github/connect" in openapi["paths"]
+    assert "/api/connectors/github/status" in openapi["paths"]
+
+    # Verify credential masking
+    assert mask_postgres_url("postgresql://admin:s3cr3tPass@db.neon.tech:5432/prod") == "postgresql://admin:***@db.neon.tech:5432/prod"
+
+    # Verify GitHub incremental SHA filter
+    commits = [{"sha": "ccc3333"}, {"sha": "bbb2222"}, {"sha": "aaa1111"}]
+    fresh = filter_new_commits_since(commits, last_seen_sha="bbb2222")
+    assert [c["sha"] for c in fresh] == ["ccc3333"]
+
+    # Verify pg_stat_statements baseline -> spike detection feeds REAL_POSTGRES into detector
+    baselines: dict = {}
+    nominal_rows = [
+        {
+            "queryid": "991234",
+            "query": "SELECT id, amount_cents FROM ledger_entries WHERE tenant_id = $1 AND created_at >= $2 LIMIT 50",
+            "calls": 100,
+            "mean_exec_time": 12.5,
+            "total_exec_time": 1250.0,
+            "shared_blks_read": 400,
+        }
+    ]
+    eval1, spikes1 = evaluate_pg_stat_rows(nominal_rows, baselines, target_service="aws-rds-prod", db_path=temp_db)
+    assert eval1 == 1
+    assert spikes1 == 0
+
+    spike_rows = [
+        {
+            "queryid": "991234",
+            "query": "SELECT * FROM ledger_entries WHERE tenant_id = $1 AND metadata::text ILIKE '%us%'",
+            "calls": 260,
+            "mean_exec_time": 3420.0,
+            "total_exec_time": 889200.0,
+            "shared_blks_read": 95400,
+        }
+    ]
+    eval2, spikes2 = evaluate_pg_stat_rows(spike_rows, baselines, target_service="aws-rds-prod", db_path=temp_db)
+    assert eval2 == 1
+    assert spikes2 == 1
+
+    switch_data_mode(DataModeRequest(data_mode="LIVE_REAL_SOURCES"))
+    ov = get_overview()
+    pg_incidents = [inc for inc in ov.incidents if inc.data_source == "REAL_POSTGRES"]
+    assert len(pg_incidents) >= 1
+    assert pg_incidents[0].projected_30d_burn > 0

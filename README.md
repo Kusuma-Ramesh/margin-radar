@@ -94,7 +94,32 @@ npm run dev
 
 Open [http://localhost:3000](http://localhost:3000) in your browser. The backend automatically seeds 14 days (336 hours) of multi-service cloud telemetry, 5 enterprise tenant accounts, Git deployments, and SQL/API logs on first boot.
 
-### 3. Run Backend Tests
+### 3. Run Real External Sources (`LIVE_REAL` Mode)
+
+MarginRadar can run against real live data sources alongside (or instead of) the demo sandbox:
+
+1. **Real Target SaaS Microservice (Port `8001`) + Concurrent Load Runner:**
+   ```powershell
+   # Terminal A (MarginRadar backend on :8000)
+   cd backend
+   .\.venv\Scripts\uvicorn app.main:app --reload --port 8000
+
+   # Terminal B (MarginRadar frontend on :3000)
+   cd frontend
+   npm run dev
+
+   # Terminal C (Instrumented SaaS target microservice on :8001)
+   cd margin-radar
+   backend\.venv\Scripts\uvicorn scripts.real_target_service:app --port 8001
+
+   # Terminal D (Send real concurrent HTTP/SQL traffic — normal or degraded)
+   backend\.venv\Scripts\python scripts\run_real_traffic.py --mode normal --rounds 5
+   backend\.venv\Scripts\python scripts\run_real_traffic.py --mode degrade --rounds 6
+   ```
+2. **Real PostgreSQL `pg_stat_statements` Poller (10s) & GitHub 30s Poller:**
+   - Open [http://localhost:3000/integrations](http://localhost:3000/integrations), connect any PostgreSQL/Neon/Supabase DSN or public GitHub `owner/repo`, and switch the top header mode toggle to **`LIVE_REAL`**.
+
+### 4. Run Backend Tests
 
 ```bash
 cd backend

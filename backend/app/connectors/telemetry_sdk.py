@@ -27,7 +27,7 @@ def process_batch_ingest(
 
     has_sql = any(bool(item.sql_query and item.sql_query.strip()) for item in req.api_logs)
     source_badge: DataSourceBadge = req.source_label or (
-        "REAL POSTGRES" if has_sql else "REAL API STREAM"
+        "REAL_POSTGRES" if has_sql else "REAL_API_STREAM"
     )
     wall_now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -174,7 +174,7 @@ def process_batch_ingest(
                 for item in items:
                     item_source: DataSourceBadge = (
                         req.source_label
-                        or ("REAL POSTGRES" if item.sql_query else "REAL API STREAM")
+                        or ("REAL_POSTGRES" if item.sql_query else "REAL_API_STREAM")
                     )
                     if item.sql_query:
                         analyzed = analyze_sql_and_diff(sql_query=item.sql_query, include_code_heuristics=False)

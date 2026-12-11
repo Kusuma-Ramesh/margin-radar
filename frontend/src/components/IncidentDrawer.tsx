@@ -110,7 +110,7 @@ export function IncidentDrawer({
                 </span>
                 <span
                   className={`rounded border px-1.5 py-0.5 font-medium ${
-                    incident.data_source === "SANDBOX SIM"
+                    incident.data_source === "SANDBOX_SIM"
                       ? "border-white/[0.08] bg-[#09090B] text-zinc-500"
                       : "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
                   }`}

@@ -1,17 +1,65 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
-from datetime import datetime, timezone
+import os
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 import httpx
 
 from ..database import get_connection, init_db
-from ..github_scanner import normalize_github_repo, scan_public_github_repo
-from ..schemas import GitHubCommitFinding, GitHubScanResponse
+from ..github_scanner import normalize_github_repo
+from ..schemas import GitHubCommitFinding, GitHubScanResponse, GitHubStatusResponse
 from ..sql_analyzer import analyze_sql_and_diff
+
+_GH_POLLER_STATE: dict[str, Any] = {
+    "connected": False,
+    "polling_active": False,
+    "repo": None,
+    "token": None,
+    "poll_interval_sec": 30,
+    "target_service": "aws-rds-prod",
+    "last_seen_sha": None,
+    "commits_synced_total": 0,
+    "last_poll_at": None,
+    "next_poll_at": None,
+    "last_error": None,
+}
+_GH_POLLER_TASK: Optional[asyncio.Task] = None
+
+
+def get_github_status() -> GitHubStatusResponse:
+    return GitHubStatusResponse(
+        connected=bool(_GH_POLLER_STATE["connected"]),
+        polling_active=bool(_GH_POLLER_STATE["polling_active"]),
+        repo=_GH_POLLER_STATE["repo"],
+        token_configured=bool(_GH_POLLER_STATE["token"] or os.environ.get("GITHUB_TOKEN")),
+        poll_interval_sec=int(_GH_POLLER_STATE["poll_interval_sec"]),
+        last_seen_sha=_GH_POLLER_STATE["last_seen_sha"],
+        commits_synced_total=int(_GH_POLLER_STATE["commits_synced_total"]),
+        last_poll_at=_GH_POLLER_STATE["last_poll_at"],
+        next_poll_at=_GH_POLLER_STATE["next_poll_at"],
+        last_error=_GH_POLLER_STATE["last_error"],
+    )
+
+
+def filter_new_commits_since(
+    commit_summaries: list[dict[str, Any]],
+    last_seen_sha: Optional[str],
+) -> list[dict[str, Any]]:
+    """Returns commits strictly newer than last_seen_sha (preserving newest-first order)."""
+    if not last_seen_sha:
+        return commit_summaries
+    fresh: list[dict[str, Any]] = []
+    for c in commit_summaries:
+        sha = str(c.get("sha") or "")
+        if sha == last_seen_sha or sha[:7] == last_seen_sha[:7]:
+            break
+        fresh.append(c)
+    return fresh
 
 
 def verify_github_signature(
@@ -60,7 +108,7 @@ def persist_real_github_commits(
                 INSERT OR REPLACE INTO deploy_commits (
                     commit_sha, repo, author, timestamp, message, files_changed,
                     diff_text, risk_score, findings_json, html_url, data_source
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'REAL GITHUB')
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'REAL_GITHUB')
                 """,
                 (
                     c.short_sha,
@@ -81,7 +129,7 @@ def persist_real_github_commits(
                 INSERT OR REPLACE INTO deployments (
                     commit_sha, timestamp, author, repo, service_name, pr_title,
                     diff_summary, changed_files, code_snippet, data_source
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'REAL GITHUB')
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'REAL_GITHUB')
                 """,
                 (
                     c.short_sha,
@@ -104,7 +152,7 @@ def persist_real_github_commits(
                         log_id, timestamp, service_name, tenant_id, tenant_name,
                         query_fingerprint, execution_time_ms, rows_scanned,
                         error_code, endpoint, stack_hint, data_source
-                    ) VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, 'REAL GITHUB')
+                    ) VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, 'REAL_GITHUB')
                     """,
                     (
                         f"gh_{c.short_sha}",
@@ -125,7 +173,7 @@ def persist_real_github_commits(
                     event_id, timestamp, source, data_source, service,
                     tenant_id, tenant_name, hourly_cost_usd, latency_ms,
                     status_code, sql_query, z_score, triggered_incident_id
-                ) VALUES (?, ?, 'github_webhook', 'REAL GITHUB', ?, NULL, NULL, ?, ?, ?, ?, ?, NULL)
+                ) VALUES (?, ?, 'github_webhook', 'REAL_GITHUB', ?, NULL, NULL, ?, ?, ?, ?, ?, NULL)
                 """,
                 (
                     f"evt_gh_{c.short_sha}",
@@ -154,20 +202,211 @@ def persist_real_github_commits(
     return flagged_count
 
 
+async def fetch_and_analyze_commits(
+    repo_input: str,
+    max_commits: int = 10,
+    github_token: Optional[str] = None,
+    only_after_sha: Optional[str] = None,
+) -> tuple[str, list[GitHubCommitFinding], float]:
+    import time
+
+    t0 = time.perf_counter()
+    repo = normalize_github_repo(repo_input)
+    headers: dict[str, str] = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "MarginRadar-Poller/2.5",
+    }
+    token = (github_token or os.environ.get("GITHUB_TOKEN", "")).strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    async with httpx.AsyncClient(timeout=15.0, headers=headers) as client:
+        list_resp = await client.get(
+            f"https://api.github.com/repos/{repo}/commits",
+            params={"per_page": max_commits},
+        )
+        if list_resp.status_code == 404:
+            raise ValueError(f"GitHub repository '{repo}' was not found or is private.")
+        if list_resp.status_code == 403:
+            raise RuntimeError("GitHub API rate limit exceeded. Supply a GITHUB_TOKEN or retry shortly.")
+        list_resp.raise_for_status()
+        raw_summaries: list[dict[str, Any]] = list_resp.json()
+
+        summaries = filter_new_commits_since(raw_summaries[:max_commits], only_after_sha)
+        if not summaries:
+            return repo, [], round((time.perf_counter() - t0) * 1000.0, 2)
+
+        async def fetch_detail(sha: str) -> dict[str, Any]:
+            r = await client.get(f"https://api.github.com/repos/{repo}/commits/{sha}")
+            return r.json() if r.status_code == 200 else {}
+
+        details = await asyncio.gather(*[fetch_detail(str(c["sha"])) for c in summaries])
+
+    findings_out: list[GitHubCommitFinding] = []
+    for summary, detail in zip(summaries, details):
+        sha = str(summary.get("sha", ""))
+        commit_obj = summary.get("commit", {})
+        author_obj = commit_obj.get("author", {}) or {}
+        author_name = str(author_obj.get("name") or (summary.get("author") or {}).get("login") or "unknown")
+        ts = str(author_obj.get("date") or "")
+        message = str(commit_obj.get("message") or "").splitlines()[0][:140]
+        html_url = str(summary.get("html_url") or f"https://github.com/{repo}/commit/{sha}")
+
+        files = detail.get("files", []) if isinstance(detail, dict) else []
+        files_changed = [str(f.get("filename")) for f in files[:15] if f.get("filename")]
+        patches = [str(f.get("patch")) for f in files if f.get("patch")]
+        combined_patch = "\n".join(patches)
+
+        analysis = analyze_sql_and_diff(
+            sql_query=None,
+            code_diff=combined_patch,
+            include_code_heuristics=True,
+        )
+        preview_lines = combined_patch.splitlines()[:18]
+        patch_preview = "\n".join(preview_lines) if preview_lines else "(No text diff available)"
+
+        findings_out.append(
+            GitHubCommitFinding(
+                sha=sha,
+                short_sha=sha[:7],
+                author=author_name,
+                timestamp=ts,
+                message=message,
+                html_url=html_url,
+                files_changed=files_changed,
+                patch_preview=patch_preview,
+                risk_score=analysis.risk_score,
+                findings=analysis.static_findings,
+            )
+        )
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return repo, findings_out, elapsed_ms
+
+
 async def sync_github_repo_commits(
     repo_input: str,
     max_commits: int = 10,
     target_service: str = "aws-rds-prod",
+    github_token: Optional[str] = None,
     db_path: str | None = None,
 ) -> GitHubScanResponse:
-    scan_res = await scan_public_github_repo(repo_input, max_commits=max_commits)
-    persist_real_github_commits(
-        repo=scan_res.repo,
-        commits=scan_res.commits,
+    repo, commits, elapsed_ms = await fetch_and_analyze_commits(
+        repo_input=repo_input,
+        max_commits=max_commits,
+        github_token=github_token,
+    )
+    flagged = await asyncio.to_thread(
+        persist_real_github_commits,
+        repo,
+        commits,
+        target_service,
+        db_path,
+    )
+    if commits:
+        _GH_POLLER_STATE["last_seen_sha"] = commits[0].sha
+        _GH_POLLER_STATE["commits_synced_total"] = int(_GH_POLLER_STATE["commits_synced_total"]) + len(commits)
+    return GitHubScanResponse(
+        repo=repo,
+        scanned_commits_count=len(commits),
+        flagged_commits_count=flagged,
+        commits=commits,
+        scan_latency_ms=elapsed_ms,
+        source="GitHub Public REST API",
+    )
+
+
+async def _github_poller_loop(db_path: str | None = None) -> None:
+    while _GH_POLLER_STATE["polling_active"]:
+        await asyncio.sleep(int(_GH_POLLER_STATE["poll_interval_sec"]))
+        if not _GH_POLLER_STATE["polling_active"]:
+            break
+        try:
+            repo_in = str(_GH_POLLER_STATE["repo"] or "")
+            if not repo_in:
+                continue
+            repo, new_commits, _ = await fetch_and_analyze_commits(
+                repo_input=repo_in,
+                max_commits=10,
+                github_token=_GH_POLLER_STATE.get("token"),
+                only_after_sha=_GH_POLLER_STATE.get("last_seen_sha"),
+            )
+            if new_commits:
+                await asyncio.to_thread(
+                    persist_real_github_commits,
+                    repo,
+                    new_commits,
+                    str(_GH_POLLER_STATE["target_service"]),
+                    db_path,
+                )
+                _GH_POLLER_STATE["last_seen_sha"] = new_commits[0].sha
+                _GH_POLLER_STATE["commits_synced_total"] = (
+                    int(_GH_POLLER_STATE["commits_synced_total"]) + len(new_commits)
+                )
+            now_dt = datetime.now(timezone.utc)
+            _GH_POLLER_STATE["last_poll_at"] = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            _GH_POLLER_STATE["next_poll_at"] = (
+                now_dt + timedelta(seconds=int(_GH_POLLER_STATE["poll_interval_sec"]))
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            _GH_POLLER_STATE["last_error"] = None
+        except Exception as exc:
+            _GH_POLLER_STATE["last_error"] = str(exc)
+            now_dt = datetime.now(timezone.utc)
+            _GH_POLLER_STATE["next_poll_at"] = (
+                now_dt + timedelta(seconds=int(_GH_POLLER_STATE["poll_interval_sec"]))
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+async def connect_github_poller(
+    repo_input: str,
+    github_token: Optional[str] = None,
+    poll_interval_sec: int = 30,
+    target_service: str = "aws-rds-prod",
+    db_path: str | None = None,
+) -> tuple[GitHubStatusResponse, GitHubScanResponse]:
+    global _GH_POLLER_TASK
+    await disconnect_github_poller()
+
+    _GH_POLLER_STATE["repo"] = normalize_github_repo(repo_input)
+    _GH_POLLER_STATE["token"] = (github_token or "").strip() or None
+    _GH_POLLER_STATE["poll_interval_sec"] = poll_interval_sec
+    _GH_POLLER_STATE["target_service"] = target_service
+    _GH_POLLER_STATE["commits_synced_total"] = 0
+    _GH_POLLER_STATE["last_seen_sha"] = None
+    _GH_POLLER_STATE["last_error"] = None
+
+    scan_res = await sync_github_repo_commits(
+        repo_input=repo_input,
+        max_commits=10,
         target_service=target_service,
+        github_token=_GH_POLLER_STATE["token"],
         db_path=db_path,
     )
-    return scan_res
+    now_dt = datetime.now(timezone.utc)
+    _GH_POLLER_STATE["connected"] = True
+    _GH_POLLER_STATE["polling_active"] = True
+    _GH_POLLER_STATE["last_poll_at"] = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    _GH_POLLER_STATE["next_poll_at"] = (
+        now_dt + timedelta(seconds=poll_interval_sec)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    _GH_POLLER_TASK = asyncio.create_task(_github_poller_loop(db_path=db_path))
+    return get_github_status(), scan_res
+
+
+async def disconnect_github_poller() -> GitHubStatusResponse:
+    global _GH_POLLER_TASK
+    _GH_POLLER_STATE["polling_active"] = False
+    _GH_POLLER_STATE["connected"] = False
+    _GH_POLLER_STATE["next_poll_at"] = None
+    if _GH_POLLER_TASK is not None:
+        _GH_POLLER_TASK.cancel()
+        try:
+            await _GH_POLLER_TASK
+        except asyncio.CancelledError:
+            pass
+        _GH_POLLER_TASK = None
+    return get_github_status()
 
 
 def parse_github_push_payload_sync(
@@ -245,10 +484,6 @@ async def process_github_push_webhook(
     target_service: str = "aws-rds-prod",
     db_path: str | None = None,
 ) -> tuple[str, list[GitHubCommitFinding]]:
-    """
-    Processes a real GitHub 'push' webhook payload. Attempts to fetch each commit's
-    patch from GitHub REST API if not inline, then parses and persists findings.
-    """
     repo_obj = payload.get("repository") or {}
     raw_repo = str(repo_obj.get("full_name") or repo_obj.get("name") or "external/repo")
     try:
@@ -263,7 +498,7 @@ async def process_github_push_webhook(
     enriched_commits: list[dict[str, Any]] = []
     async with httpx.AsyncClient(
         timeout=6.0,
-        headers={"Accept": "application/vnd.github+json", "User-Agent": "MarginRadar-Webhook/2.0"},
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "MarginRadar-Webhook/2.5"},
     ) as client:
         for rc in raw_commits[:10]:
             rc_copy = dict(rc)

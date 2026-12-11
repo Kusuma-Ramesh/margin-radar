@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 IncidentCategory = Literal["dual_impact", "cloud_leak", "churn_risk"]
 SeverityLevel = Literal["critical", "high", "medium", "low"]
 IncidentStatus = Literal["active", "acknowledged", "mitigated", "resolved"]
-DataSourceBadge = Literal["REAL GITHUB", "REAL API STREAM", "REAL POSTGRES", "SANDBOX SIM"]
+DataSourceBadge = Literal["REAL_GITHUB", "REAL_API_STREAM", "REAL_POSTGRES", "SANDBOX_SIM"]
 DataMode = Literal["LIVE_REAL_SOURCES", "DEMO_SANDBOX"]
 ScenarioType = Literal[
     "unindexed_sql_deploy",
@@ -36,7 +36,7 @@ class DeploymentMarker(BaseModel):
     service_name: str
     pr_title: str
     author: str
-    data_source: DataSourceBadge = "SANDBOX SIM"
+    data_source: DataSourceBadge = "SANDBOX_SIM"
 
 
 class EvidenceLog(BaseModel):
@@ -118,7 +118,7 @@ class Incident(BaseModel):
     category: IncidentCategory
     severity: SeverityLevel
     status: IncidentStatus
-    data_source: DataSourceBadge = "SANDBOX SIM"
+    data_source: DataSourceBadge = "SANDBOX_SIM"
     detected_at: str
     service_name: str
     projected_30d_burn: float
@@ -187,7 +187,7 @@ class StreamEvent(BaseModel):
     event_id: str
     timestamp: str
     source: Literal["stream_worker", "webhook_ingest", "simulator", "github_webhook", "batch_sdk"]
-    data_source: DataSourceBadge = "SANDBOX SIM"
+    data_source: DataSourceBadge = "SANDBOX_SIM"
     service: str
     tenant_id: Optional[str] = None
     tenant_name: Optional[str] = None
@@ -444,3 +444,41 @@ class BatchIngestResponse(BaseModel):
     triggered_incidents: list[Incident]
     detector_latency_ms: float
     dashboard: DashboardResponse
+
+
+class PostgresConnectRequest(BaseModel):
+    connection_url: str
+    poll_interval_sec: int = Field(default=10, ge=3, le=300)
+    target_service: str = "aws-rds-prod"
+
+
+class PostgresStatusResponse(BaseModel):
+    connected: bool
+    polling_active: bool
+    masked_url: Optional[str] = None
+    poll_interval_sec: int = 10
+    pg_stat_statements_enabled: bool = False
+    queries_tracked: int = 0
+    last_poll_at: Optional[str] = None
+    next_poll_at: Optional[str] = None
+    last_error: Optional[str] = None
+
+
+class GitHubConnectRequest(BaseModel):
+    repo: str
+    github_token: Optional[str] = None
+    poll_interval_sec: int = Field(default=30, ge=10, le=600)
+    target_service: str = "aws-rds-prod"
+
+
+class GitHubStatusResponse(BaseModel):
+    connected: bool
+    polling_active: bool
+    repo: Optional[str] = None
+    token_configured: bool = False
+    poll_interval_sec: int = 30
+    last_seen_sha: Optional[str] = None
+    commits_synced_total: int = 0
+    last_poll_at: Optional[str] = None
+    next_poll_at: Optional[str] = None
+    last_error: Optional[str] = None

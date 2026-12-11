@@ -2,10 +2,10 @@ export type IncidentCategory = "dual_impact" | "cloud_leak" | "churn_risk";
 export type SeverityLevel = "critical" | "high" | "medium" | "low";
 export type IncidentStatus = "active" | "acknowledged" | "mitigated" | "resolved";
 export type DataSourceBadge =
-  | "REAL GITHUB"
-  | "REAL API STREAM"
-  | "REAL POSTGRES"
-  | "SANDBOX SIM";
+  | "REAL_GITHUB"
+  | "REAL_API_STREAM"
+  | "REAL_POSTGRES"
+  | "SANDBOX_SIM";
 export type DataMode = "LIVE_REAL_SOURCES" | "DEMO_SANDBOX";
 export type ScenarioType =
   | "unindexed_sql_deploy"
@@ -367,6 +367,31 @@ export interface GitHubSyncResponse {
   dashboard: DashboardResponse;
 }
 
+export interface PostgresStatusResponse {
+  connected: boolean;
+  polling_active: boolean;
+  masked_url: string | null;
+  poll_interval_sec: number;
+  pg_stat_statements_enabled: boolean;
+  queries_tracked: number;
+  last_poll_at: string | null;
+  next_poll_at: string | null;
+  last_error: string | null;
+}
+
+export interface GitHubStatusResponse {
+  connected: boolean;
+  polling_active: boolean;
+  repo: string | null;
+  token_configured: boolean;
+  poll_interval_sec: number;
+  last_seen_sha: string | null;
+  commits_synced_total: number;
+  last_poll_at: string | null;
+  next_poll_at: string | null;
+  last_error: string | null;
+}
+
 export const API_BASE =
   process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://localhost:8000";
 
@@ -483,6 +508,54 @@ export function syncGitHubConnector(
     method: "POST",
     body: JSON.stringify({ repo, max_commits, target_service }),
   });
+}
+
+export function connectGitHubPoller(
+  repo: string,
+  github_token?: string,
+  poll_interval_sec = 30,
+  target_service = "aws-rds-prod"
+): Promise<GitHubSyncResponse> {
+  return requestJson<GitHubSyncResponse>("/api/connectors/github/connect", {
+    method: "POST",
+    body: JSON.stringify({
+      repo,
+      github_token: github_token || null,
+      poll_interval_sec,
+      target_service,
+    }),
+  });
+}
+
+export function disconnectGitHubPoller(): Promise<GitHubStatusResponse> {
+  return requestJson<GitHubStatusResponse>("/api/connectors/github/disconnect", {
+    method: "POST",
+  });
+}
+
+export function fetchGitHubStatus(): Promise<GitHubStatusResponse> {
+  return requestJson<GitHubStatusResponse>("/api/connectors/github/status");
+}
+
+export function connectPostgres(
+  connection_url: string,
+  poll_interval_sec = 10,
+  target_service = "aws-rds-prod"
+): Promise<PostgresStatusResponse> {
+  return requestJson<PostgresStatusResponse>("/api/connectors/postgres/connect", {
+    method: "POST",
+    body: JSON.stringify({ connection_url, poll_interval_sec, target_service }),
+  });
+}
+
+export function disconnectPostgres(): Promise<PostgresStatusResponse> {
+  return requestJson<PostgresStatusResponse>("/api/connectors/postgres/disconnect", {
+    method: "POST",
+  });
+}
+
+export function fetchPostgresStatus(): Promise<PostgresStatusResponse> {
+  return requestJson<PostgresStatusResponse>("/api/connectors/postgres/status");
 }
 
 export function formatCurrency(value: number, compact = false): string {

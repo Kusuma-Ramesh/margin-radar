@@ -11,9 +11,17 @@ from fastapi import Body, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from .connectors.github_connector import (
+    connect_github_poller,
+    disconnect_github_poller,
+    get_github_status,
     process_github_push_webhook,
     sync_github_repo_commits,
     verify_github_signature,
+)
+from .connectors.postgres_collector import (
+    connect_postgres,
+    disconnect_postgres,
+    get_postgres_status,
 )
 from .connectors.telemetry_sdk import process_batch_ingest
 from .database import get_connection, init_db
@@ -39,13 +47,17 @@ from .schemas import (
     DashboardResponse,
     DataModeRequest,
     DataModeResponse,
+    GitHubConnectRequest,
     GitHubScanRequest,
     GitHubScanResponse,
+    GitHubStatusResponse,
     GitHubSyncRequest,
     GitHubSyncResponse,
     GitHubWebhookResponse,
     IngestPayload,
     IngestResponse,
+    PostgresConnectRequest,
+    PostgresStatusResponse,
     SimulateRequest,
     SimulateResponse,
     StreamEvent,
@@ -108,6 +120,8 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        await disconnect_postgres()
+        await disconnect_github_poller()
         if _STREAM_TASK is not None:
             _STREAM_TASK.cancel()
             try:
@@ -119,7 +133,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title="MarginRadar API",
     description="Unified Cloud FinOps (CloudLeak) & Customer Retention Telemetry (ChurnRadar) Command Center",
-    version="2.5.0",
+    version="3.0.0",
     lifespan=lifespan,
 )
 
@@ -183,7 +197,7 @@ def get_stream_events(limit: int = 50) -> list[StreamEvent]:
         seed_telemetry()
     events = load_stream_events(limit=min(200, max(1, limit)))
     if get_data_mode() == "LIVE_REAL_SOURCES":
-        return [ev for ev in events if ev.data_source != "SANDBOX SIM"]
+        return [ev for ev in events if ev.data_source != "SANDBOX_SIM"]
     return events
 
 
@@ -258,7 +272,7 @@ def ingest_batch_telemetry(req: BatchIngestRequest) -> BatchIngestResponse:
     triggered = [
         inc
         for inc in dashboard.incidents
-        if inc.data_source in ("REAL API STREAM", "REAL POSTGRES") and inc.status != "resolved"
+        if inc.data_source in ("REAL_API_STREAM", "REAL_POSTGRES") and inc.status != "resolved"
     ]
     return BatchIngestResponse(
         status="ingested",
@@ -270,6 +284,85 @@ def ingest_batch_telemetry(req: BatchIngestRequest) -> BatchIngestResponse:
         detector_latency_ms=dashboard.stream_status.detector_latency_ms,
         dashboard=dashboard,
     )
+
+
+# --- PostgreSQL pg_stat_statements Live Collector ---
+
+
+@app.post("/api/connectors/postgres/connect", response_model=PostgresStatusResponse)
+async def postgres_connect_endpoint(req: PostgresConnectRequest) -> PostgresStatusResponse:
+    try:
+        status = await connect_postgres(
+            connection_url=req.connection_url,
+            poll_interval_sec=req.poll_interval_sec,
+            target_service=req.target_service,
+        )
+        clear_synthesis_cache()
+        return status
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ConnectionError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/api/connectors/postgres/disconnect", response_model=PostgresStatusResponse)
+async def postgres_disconnect_endpoint() -> PostgresStatusResponse:
+    return await disconnect_postgres()
+
+
+@app.get("/api/connectors/postgres/status", response_model=PostgresStatusResponse)
+def postgres_status_endpoint() -> PostgresStatusResponse:
+    return get_postgres_status()
+
+
+# --- GitHub Live Poller & Webhook ---
+
+
+@app.post("/api/connectors/github/connect", response_model=GitHubSyncResponse)
+async def github_connect_poller_endpoint(req: GitHubConnectRequest) -> GitHubSyncResponse:
+    try:
+        _, scan_res = await connect_github_poller(
+            repo_input=req.repo,
+            github_token=req.github_token,
+            poll_interval_sec=req.poll_interval_sec,
+            target_service=req.target_service,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"GitHub poller failed to connect '{req.repo}': {exc}",
+        ) from exc
+
+    clear_synthesis_cache()
+    dashboard = build_dashboard_payload(
+        synthesizer_fn=synthesize_remediation,
+        stream_status=_current_stream_status(),
+    )
+    gh_incidents = [inc for inc in dashboard.incidents if inc.data_source == "REAL_GITHUB"]
+    return GitHubSyncResponse(
+        status="connected",
+        repo=scan_res.repo,
+        synced_commits_count=scan_res.scanned_commits_count,
+        flagged_commits_count=scan_res.flagged_commits_count,
+        commits=scan_res.commits,
+        triggered_incidents=gh_incidents,
+        scan_latency_ms=scan_res.scan_latency_ms,
+        dashboard=dashboard,
+    )
+
+
+@app.post("/api/connectors/github/disconnect", response_model=GitHubStatusResponse)
+async def github_disconnect_poller_endpoint() -> GitHubStatusResponse:
+    return await disconnect_github_poller()
+
+
+@app.get("/api/connectors/github/status", response_model=GitHubStatusResponse)
+def github_status_endpoint() -> GitHubStatusResponse:
+    return get_github_status()
 
 
 @app.post("/api/webhooks/github", response_model=GitHubWebhookResponse)
@@ -304,7 +397,7 @@ async def github_push_webhook(
         synthesizer_fn=synthesize_remediation,
         stream_status=_current_stream_status(),
     )
-    gh_incidents = [inc for inc in dashboard.incidents if inc.data_source == "REAL GITHUB"]
+    gh_incidents = [inc for inc in dashboard.incidents if inc.data_source == "REAL_GITHUB"]
     return GitHubWebhookResponse(
         status="processed",
         repo=repo,
@@ -337,7 +430,7 @@ async def sync_github_connector(req: GitHubSyncRequest) -> GitHubSyncResponse:
         synthesizer_fn=synthesize_remediation,
         stream_status=_current_stream_status(),
     )
-    gh_incidents = [inc for inc in dashboard.incidents if inc.data_source == "REAL GITHUB"]
+    gh_incidents = [inc for inc in dashboard.incidents if inc.data_source == "REAL_GITHUB"]
     return GitHubSyncResponse(
         status="synced",
         repo=scan_res.repo,

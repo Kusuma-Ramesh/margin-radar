@@ -1,8 +1,9 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import {
+  Activity,
   AlertTriangle,
   ArrowRight,
   Check,
@@ -13,13 +14,21 @@ import {
   GitCommitHorizontal,
   Loader2,
   PlugZap,
+  Power,
   Terminal,
   Webhook,
 } from "lucide-react";
 import {
   API_BASE,
+  GitHubStatusResponse,
   GitHubSyncResponse,
-  syncGitHubConnector,
+  PostgresStatusResponse,
+  connectGitHubPoller,
+  connectPostgres,
+  disconnectGitHubPoller,
+  disconnectPostgres,
+  fetchGitHubStatus,
+  fetchPostgresStatus,
 } from "@/lib/api";
 import { useTelemetry } from "@/components/TelemetryProvider";
 
@@ -29,37 +38,66 @@ mr = MarginRadarClient(
     base_url="${API_BASE}",
     service="aws-rds-prod",
     flush_interval_sec=2.0,
+    source_label="REAL_API_STREAM",
 )
 
-# 1. Drop-in FastAPI/Starlette HTTP middleware
-app.middleware("http")(fastapi_margin_middleware(mr))
+app.middleware("http")(fastapi_margin_middleware(mr))`;
 
-# 2. Or track individual SQL queries & tenant metrics
-mr.track_request(
-    tenant_id="ten_stark",
-    tenant_name="Stark Logistics",
-    arr_usd=600000,
-    endpoint="/api/v2/ledger/export",
-    status_code=200,
-    latency_ms=42.5,
-    sql_query="SELECT id, amount_cents FROM ledger_entries WHERE tenant_id = ? LIMIT 50",
-    rows_scanned=50,
-)`;
+const TARGET_SERVICE_CMD = `backend\\.venv\\Scripts\\uvicorn scripts.real_target_service:app --port 8001`;
+const LOAD_RUNNER_CMD = `backend\\.venv\\Scripts\\python scripts\\run_real_traffic.py --mode degrade --rounds 6`;
 
-const CLI_SNIPPET = `python scripts/live_traffic_generator.py --url ${API_BASE} --rounds 8 --inject-slow-sql`;
+function secondsUntil(isoTs: string | null): number | null {
+  if (!isoTs) return null;
+  const diff = Math.round((new Date(isoTs).getTime() - Date.now()) / 1000);
+  return Math.max(0, diff);
+}
 
 export default function IntegrationsPage() {
-  const { data, setDataMode, applyDashboard, showToast } = useTelemetry();
-  const [repo, setRepo] = useState("tiangolo/fastapi");
-  const [targetService, setTargetService] = useState("aws-rds-prod");
-  const [syncing, setSyncing] = useState(false);
-  const [syncResult, setSyncResult] = useState<GitHubSyncResponse | null>(null);
-  const [syncError, setSyncError] = useState<string | null>(null);
+  const { data, setDataMode, applyDashboard, refresh, showToast } = useTelemetry();
+
+  // GitHub 30s Poller state
+  const [repo, setRepo] = useState("Kusuma-Ramesh/margin-radar");
+  const [ghToken, setGhToken] = useState("");
+  const [ghStatus, setGhStatus] = useState<GitHubStatusResponse | null>(null);
+  const [ghResult, setGhResult] = useState<GitHubSyncResponse | null>(null);
+  const [ghConnecting, setGhConnecting] = useState(false);
+  const [ghError, setGhError] = useState<string | null>(null);
+
+  // PostgreSQL pg_stat_statements state
+  const [pgUrl, setPgUrl] = useState("");
+  const [pgInterval, setPgInterval] = useState(10);
+  const [pgStatus, setPgStatus] = useState<PostgresStatusResponse | null>(null);
+  const [pgConnecting, setPgConnecting] = useState(false);
+  const [pgError, setPgError] = useState<string | null>(null);
+
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [, setClockTick] = useState(0);
+
+  const loadStatuses = useCallback(async () => {
+    try {
+      const [g, p] = await Promise.all([fetchGitHubStatus(), fetchPostgresStatus()]);
+      setGhStatus(g);
+      setPgStatus(p);
+    } catch {
+      // ignore transient status poll failures
+    }
+  }, []);
+
+  useEffect(() => {
+    loadStatuses();
+    const timer = setInterval(() => {
+      setClockTick((t) => t + 1);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [loadStatuses, data?.stream_status?.tick_count]);
 
   const dataMode = data?.data_mode ?? "DEMO_SANDBOX";
   const connectors = data?.connectors ?? [];
+  const apiConnector = connectors.find((c) => c.connector_id === "api_stream");
   const webhookUrl = `${API_BASE}/api/webhooks/github`;
+
+  const ghCountdown = secondsUntil(ghStatus?.next_poll_at ?? null);
+  const pgCountdown = secondsUntil(pgStatus?.next_poll_at ?? null);
 
   const handleCopy = async (text: string, key: string) => {
     try {
@@ -71,22 +109,55 @@ export default function IntegrationsPage() {
     }
   };
 
-  const handleSyncGitHub = async (e: React.FormEvent) => {
+  const handleConnectGitHub = async (e: React.FormEvent) => {
     e.preventDefault();
-    setSyncing(true);
-    setSyncError(null);
+    setGhConnecting(true);
+    setGhError(null);
     try {
-      const res = await syncGitHubConnector(repo, 10, targetService);
-      setSyncResult(res);
+      const res = await connectGitHubPoller(repo, ghToken || undefined, 30, "aws-rds-prod");
+      setGhResult(res);
       applyDashboard(res.dashboard);
+      await loadStatuses();
       showToast(
-        `Synced ${res.synced_commits_count} real commits from ${res.repo} (${res.flagged_commits_count} flagged)`
+        `GitHub poller connected to ${res.repo} (every 30s) • ${res.synced_commits_count} commits synced`
       );
     } catch (err) {
-      setSyncError(err instanceof Error ? err.message : "Failed to sync GitHub repo");
+      setGhError(err instanceof Error ? err.message : "Failed to connect GitHub poller");
     } finally {
-      setSyncing(false);
+      setGhConnecting(false);
     }
+  };
+
+  const handleDisconnectGitHub = async () => {
+    const st = await disconnectGitHubPoller();
+    setGhStatus(st);
+    showToast("GitHub background poller stopped");
+  };
+
+  const handleConnectPostgres = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPgConnecting(true);
+    setPgError(null);
+    try {
+      const st = await connectPostgres(pgUrl, pgInterval, "aws-rds-prod");
+      setPgStatus(st);
+      await refresh();
+      showToast(
+        `PostgreSQL connected (${st.queries_tracked} queries tracked via ${
+          st.pg_stat_statements_enabled ? "pg_stat_statements" : "pg_stat_activity"
+        })`
+      );
+    } catch (err) {
+      setPgError(err instanceof Error ? err.message : "Failed to connect PostgreSQL");
+    } finally {
+      setPgConnecting(false);
+    }
+  };
+
+  const handleDisconnectPostgres = async () => {
+    const st = await disconnectPostgres();
+    setPgStatus(st);
+    showToast("PostgreSQL collector disconnected");
   };
 
   return (
@@ -97,11 +168,12 @@ export default function IntegrationsPage() {
           <div className="flex items-center gap-2">
             <PlugZap className="h-4 w-4 text-emerald-400" />
             <h1 className="text-sm font-semibold text-zinc-100">
-              Real Data Sources &amp; Live Integrations
+              Real-Time External Data Sources &amp; Live Collectors
             </h1>
           </div>
           <p className="mt-1 text-xs text-zinc-400">
-            Connect live GitHub commit diff pipelines, drop-in application telemetry SDKs, and PostgreSQL query collectors.
+            Configure genuine external streams for <code className="font-mono text-zinc-200">LIVE_REAL</code> mode: 30s GitHub commit poller, 10s PostgreSQL{" "}
+            <code className="font-mono text-zinc-200">pg_stat_statements</code> monitor, and instrumented microservice telemetry.
           </p>
         </div>
 
@@ -115,7 +187,7 @@ export default function IntegrationsPage() {
                 : "text-zinc-500 hover:text-zinc-300"
             }`}
           >
-            LIVE_REAL_SOURCES
+            LIVE_REAL
           </button>
           <button
             type="button"
@@ -131,178 +203,397 @@ export default function IntegrationsPage() {
         </div>
       </div>
 
-      {/* Live Connector Status Cards */}
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-        {connectors.map((c) => (
-          <div
-            key={c.connector_id}
-            className="rounded-lg border border-white/[0.08] bg-[#0E0E11] p-4"
-          >
+      {/* 3 Live Data Source Panels */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+        {/* 1. Live GitHub Repo Poller (30s) */}
+        <div className="flex flex-col justify-between space-y-4 rounded-lg border border-white/[0.08] bg-[#0E0E11] p-4">
+          <div className="space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <span className="font-mono text-[10px] font-semibold text-zinc-400">
-                {c.data_source}
-              </span>
+              <div className="flex items-center gap-2">
+                <GitBranch className="h-4 w-4 text-zinc-300" />
+                <span className="text-xs font-semibold text-zinc-100">
+                  Live GitHub Repo Poller (30s)
+                </span>
+              </div>
               <span
                 className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[10px] ${
-                  c.connected
+                  ghStatus?.polling_active
                     ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
                     : "border-white/[0.08] bg-[#09090B] text-zinc-500"
                 }`}
               >
                 <span
                   className={`h-1.5 w-1.5 rounded-full ${
-                    c.connected ? "bg-emerald-400" : "bg-zinc-600"
+                    ghStatus?.polling_active ? "bg-emerald-400 animate-pulse" : "bg-zinc-600"
                   }`}
                 />
-                {c.connected ? "Connected" : "Standby"}
+                {ghStatus?.polling_active ? "POLLING 30S" : "STANDBY"}
               </span>
             </div>
-            <div className="mt-2 text-xs font-semibold text-zinc-100">{c.label}</div>
-            <div className="mt-1 text-[11px] text-zinc-400">{c.details}</div>
-            <div className="mt-3 flex items-center justify-between border-t border-white/[0.06] pt-2 font-mono text-[10px] text-zinc-500">
-              <span>Events: {c.events_count}</span>
-              <span>
-                Last:{" "}
-                {c.last_event_at
-                  ? c.last_event_at.replace("T", " ").replace("Z", " UTC")
+
+            <form onSubmit={handleConnectGitHub} className="space-y-2.5">
+              <div>
+                <label className="mb-1 block font-mono text-[10px] uppercase text-zinc-500">
+                  Repository (owner/repo)
+                </label>
+                <input
+                  value={repo}
+                  onChange={(e) => setRepo(e.target.value)}
+                  placeholder="Kusuma-Ramesh/margin-radar"
+                  className="w-full rounded-md border border-white/[0.08] bg-[#09090B] px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-zinc-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block font-mono text-[10px] uppercase text-zinc-500">
+                  Optional GitHub Token (higher rate limit)
+                </label>
+                <input
+                  type="password"
+                  value={ghToken}
+                  onChange={(e) => setGhToken(e.target.value)}
+                  placeholder="ghp_... (optional for public repos)"
+                  className="w-full rounded-md border border-white/[0.08] bg-[#09090B] px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-zinc-500 focus:outline-none"
+                />
+              </div>
+
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="submit"
+                  disabled={ghConnecting || !repo.trim()}
+                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md bg-zinc-100 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-white disabled:opacity-60"
+                >
+                  {ghConnecting ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      Connecting...
+                    </>
+                  ) : (
+                    <>
+                      <GitCommitHorizontal className="h-3.5 w-3.5" />
+                      Start 30s Poller
+                    </>
+                  )}
+                </button>
+                {ghStatus?.polling_active && (
+                  <button
+                    type="button"
+                    onClick={handleDisconnectGitHub}
+                    title="Stop GitHub poller"
+                    className="rounded-md border border-white/[0.08] bg-[#09090B] p-1.5 text-zinc-400 hover:text-rose-400"
+                  >
+                    <Power className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            </form>
+
+            {ghError && (
+              <div className="rounded border border-rose-500/30 bg-rose-500/10 p-2 text-[11px] text-rose-300">
+                {ghError}
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-1 border-t border-white/[0.06] pt-3 font-mono text-[11px] text-zinc-400">
+            <div className="flex justify-between">
+              <span>Last Synced SHA:</span>
+              <span className="text-zinc-200">
+                {ghStatus?.last_seen_sha ? ghStatus.last_seen_sha.slice(0, 7) : "—"}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span>Commits Tracked:</span>
+              <span className="text-zinc-200">{ghStatus?.commits_synced_total ?? 0}</span>
+            </div>
+            <div className="flex justify-between">
+              <span>Next Poll:</span>
+              <span className="text-emerald-400">
+                {ghStatus?.polling_active && ghCountdown !== null
+                  ? `in ${ghCountdown}s`
+                  : "Paused"}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* 2. Live PostgreSQL pg_stat_statements Monitor (10s) */}
+        <div className="flex flex-col justify-between space-y-4 rounded-lg border border-white/[0.08] bg-[#0E0E11] p-4">
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Database className="h-4 w-4 text-zinc-300" />
+                <span className="text-xs font-semibold text-zinc-100">
+                  PostgreSQL pg_stat_statements
+                </span>
+              </div>
+              <span
+                className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[10px] ${
+                  pgStatus?.polling_active
+                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+                    : "border-white/[0.08] bg-[#09090B] text-zinc-500"
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    pgStatus?.polling_active ? "bg-emerald-400 animate-pulse" : "bg-zinc-600"
+                  }`}
+                />
+                {pgStatus?.polling_active ? "LIVE 10S" : "STANDBY"}
+              </span>
+            </div>
+
+            <form onSubmit={handleConnectPostgres} className="space-y-2.5">
+              <div>
+                <label className="mb-1 block font-mono text-[10px] uppercase text-zinc-500">
+                  PostgreSQL / Neon / Supabase DSN
+                </label>
+                <input
+                  type="password"
+                  value={pgUrl}
+                  onChange={(e) => setPgUrl(e.target.value)}
+                  placeholder="postgresql://user:pass@host:5432/dbname"
+                  className="w-full rounded-md border border-white/[0.08] bg-[#09090B] px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-zinc-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block font-mono text-[10px] uppercase text-zinc-500">
+                  Poll Interval (seconds)
+                </label>
+                <input
+                  type="number"
+                  min={3}
+                  max={300}
+                  value={pgInterval}
+                  onChange={(e) => setPgInterval(Number(e.target.value))}
+                  className="w-full rounded-md border border-white/[0.08] bg-[#09090B] px-3 py-1.5 font-mono text-xs text-zinc-100 focus:border-zinc-500 focus:outline-none"
+                />
+              </div>
+
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="submit"
+                  disabled={pgConnecting || !pgUrl.trim()}
+                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md bg-zinc-100 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-white disabled:opacity-60"
+                >
+                  {pgConnecting ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      Testing...
+                    </>
+                  ) : (
+                    <>
+                      <Database className="h-3.5 w-3.5" />
+                      Connect &amp; Test
+                    </>
+                  )}
+                </button>
+                {pgStatus?.polling_active && (
+                  <button
+                    type="button"
+                    onClick={handleDisconnectPostgres}
+                    title="Disconnect PostgreSQL"
+                    className="rounded-md border border-white/[0.08] bg-[#09090B] p-1.5 text-zinc-400 hover:text-rose-400"
+                  >
+                    <Power className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            </form>
+
+            {pgError && (
+              <div className="rounded border border-rose-500/30 bg-rose-500/10 p-2 text-[11px] text-rose-300">
+                {pgError}
+              </div>
+            )}
+            {pgStatus?.last_error && !pgError && (
+              <div className="rounded border border-white/[0.08] bg-[#09090B] p-2 text-[11px] text-zinc-400">
+                {pgStatus.last_error}
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-1 border-t border-white/[0.06] pt-3 font-mono text-[11px] text-zinc-400">
+            <div className="flex justify-between">
+              <span>pg_stat_statements:</span>
+              <span className="text-zinc-200">
+                {pgStatus?.connected
+                  ? pgStatus.pg_stat_statements_enabled
+                    ? "Enabled"
+                    : "Activity Fallback"
+                  : "Not Connected"}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span>Queries Tracked:</span>
+              <span className="text-zinc-200">{pgStatus?.queries_tracked ?? 0}</span>
+            </div>
+            <div className="flex justify-between">
+              <span>Next Poll:</span>
+              <span className="text-emerald-400">
+                {pgStatus?.polling_active && pgCountdown !== null
+                  ? `in ${pgCountdown}s`
+                  : "Paused"}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* 3. Live Microservice SDK Stream (Port 8001) */}
+        <div className="flex flex-col justify-between space-y-4 rounded-lg border border-white/[0.08] bg-[#0E0E11] p-4">
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Activity className="h-4 w-4 text-zinc-300" />
+                <span className="text-xs font-semibold text-zinc-100">
+                  Live Microservice SDK (:8001)
+                </span>
+              </div>
+              <span
+                className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[10px] ${
+                  apiConnector?.connected
+                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+                    : "border-white/[0.08] bg-[#09090B] text-zinc-500"
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    apiConnector?.connected ? "bg-emerald-400 animate-pulse" : "bg-zinc-600"
+                  }`}
+                />
+                {apiConnector?.connected ? "RECEIVING" : "STANDBY"}
+              </span>
+            </div>
+
+            <p className="text-xs text-zinc-400">
+              Start the instrumented FastAPI SaaS microservice on port{" "}
+              <code className="font-mono text-zinc-200">8001</code> and fire concurrent traffic to stream authentic HTTP &amp; SQL telemetry into{" "}
+              <code className="font-mono text-zinc-200">POST /api/v1/ingest/batch</code>.
+            </p>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                <span className="font-mono">1. Start Target Service (:8001)</span>
+                <button
+                  type="button"
+                  onClick={() => handleCopy(TARGET_SERVICE_CMD, "svc_cmd")}
+                  className="inline-flex items-center gap-1 text-[10px] text-zinc-300 hover:text-white"
+                >
+                  {copiedKey === "svc_cmd" ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                  Copy
+                </button>
+              </div>
+              <pre className="overflow-x-auto rounded border border-white/[0.06] bg-[#070709] p-2 font-mono text-[10px] text-zinc-300">
+                {TARGET_SERVICE_CMD}
+              </pre>
+
+              <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                <span className="font-mono">2. Run Concurrent Traffic</span>
+                <button
+                  type="button"
+                  onClick={() => handleCopy(LOAD_RUNNER_CMD, "load_cmd")}
+                  className="inline-flex items-center gap-1 text-[10px] text-zinc-300 hover:text-white"
+                >
+                  {copiedKey === "load_cmd" ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                  Copy
+                </button>
+              </div>
+              <pre className="overflow-x-auto rounded border border-white/[0.06] bg-[#070709] p-2 font-mono text-[10px] text-zinc-300">
+                {LOAD_RUNNER_CMD}
+              </pre>
+            </div>
+          </div>
+
+          <div className="space-y-1 border-t border-white/[0.06] pt-3 font-mono text-[11px] text-zinc-400">
+            <div className="flex justify-between">
+              <span>Events Received:</span>
+              <span className="text-zinc-200">{apiConnector?.events_count ?? 0}</span>
+            </div>
+            <div className="flex justify-between">
+              <span>Last Event:</span>
+              <span className="text-zinc-200">
+                {apiConnector?.last_event_at
+                  ? apiConnector.last_event_at.replace("T", " ").replace("Z", " UTC")
                   : "Never"}
               </span>
             </div>
           </div>
-        ))}
+        </div>
       </div>
 
-      {/* Split Grid: Connect Real GitHub Repo + Copy SDK & Webhook */}
+      {/* Synced GitHub Commits Result + Drop-in SDK & Webhook Reference */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-        {/* Left: Real GitHub Repo Poller */}
-        <div className="space-y-4 rounded-lg border border-white/[0.08] bg-[#0E0E11] p-4 lg:col-span-6">
-          <div>
-            <div className="flex items-center gap-2">
-              <GitBranch className="h-4 w-4 text-zinc-300" />
-              <h2 className="text-xs font-semibold text-zinc-100">
-                Connect Real GitHub Repository
-              </h2>
-            </div>
-            <p className="mt-1 text-xs text-zinc-400">
-              Fetches the latest 10 commits and diffs via GitHub REST API, scans patches with{" "}
-              <code className="font-mono text-zinc-300">sql_analyzer.py</code>, and surfaces real findings in the Command Center.
-            </p>
+        <div className="rounded-lg border border-white/[0.08] bg-[#0E0E11] p-4 lg:col-span-6">
+          <div className="mb-2 flex items-center justify-between">
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
+              <Webhook className="h-3.5 w-3.5 text-zinc-400" />
+              GitHub Push Webhook Endpoint
+            </span>
+            <button
+              type="button"
+              onClick={() => handleCopy(webhookUrl, "wh")}
+              className="inline-flex items-center gap-1 rounded border border-white/[0.08] bg-[#09090B] px-2 py-1 text-[11px] text-zinc-300 hover:border-white/[0.2]"
+            >
+              {copiedKey === "wh" ? (
+                <>
+                  <Check className="h-3 w-3 text-emerald-400" /> Copied
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3 w-3" /> Copy URL
+                </>
+              )}
+            </button>
+          </div>
+          <div className="rounded border border-white/[0.06] bg-[#070709] px-3 py-2 font-mono text-xs text-zinc-200">
+            {webhookUrl}
           </div>
 
-          <form onSubmit={handleSyncGitHub} className="space-y-3">
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              <input
-                value={repo}
-                onChange={(e) => setRepo(e.target.value)}
-                placeholder="owner/repo (e.g. tiangolo/fastapi)"
-                className="sm:col-span-2 rounded-md border border-white/[0.08] bg-[#09090B] px-3 py-2 font-mono text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-zinc-500 focus:outline-none"
-              />
-              <select
-                value={targetService}
-                onChange={(e) => setTargetService(e.target.value)}
-                className="rounded-md border border-white/[0.08] bg-[#09090B] px-2.5 py-2 font-mono text-xs text-zinc-200"
-              >
-                <option value="aws-rds-prod">aws-rds-prod</option>
-                <option value="aws-eks-workers">aws-eks-workers</option>
-                <option value="aws-s3-egress">aws-s3-egress</option>
-                <option value="ai-inference-gpu">ai-inference-gpu</option>
-              </select>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-500">
-                <span>Presets:</span>
-                {["tiangolo/fastapi", "pallets/flask", "encode/httpx"].map((sample) => (
-                  <button
-                    key={sample}
-                    type="button"
-                    onClick={() => setRepo(sample)}
-                    className="rounded border border-white/[0.08] bg-[#09090B] px-2 py-0.5 font-mono text-[10px] text-zinc-300 hover:border-white/[0.2]"
-                  >
-                    {sample}
-                  </button>
-                ))}
-              </div>
-
-              <button
-                type="submit"
-                disabled={syncing || !repo.trim()}
-                className="inline-flex items-center gap-1.5 rounded-md bg-zinc-100 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-white disabled:opacity-60"
-              >
-                {syncing ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    Syncing Commits...
-                  </>
-                ) : (
-                  <>
-                    <GitCommitHorizontal className="h-3.5 w-3.5" />
-                    Sync Real Commits
-                  </>
-                )}
-              </button>
-            </div>
-          </form>
-
-          {syncError && (
-            <div className="rounded-md border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300">
-              {syncError}
-            </div>
-          )}
-
-          {syncResult && (
-            <div className="space-y-2.5 border-t border-white/[0.08] pt-3">
+          {ghResult && (
+            <div className="mt-4 space-y-2 border-t border-white/[0.08] pt-3">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-mono text-zinc-200">
-                  Synced {syncResult.synced_commits_count} commits ({syncResult.flagged_commits_count} flagged)
+                  {ghResult.repo}: {ghResult.synced_commits_count} commits ({ghResult.flagged_commits_count} flagged)
                 </span>
                 <Link
                   href="/"
                   className="inline-flex items-center gap-1 font-mono text-[11px] text-emerald-400 hover:underline"
                 >
-                  View in Command Center
+                  Open Command Center
                   <ArrowRight className="h-3 w-3" />
                 </Link>
               </div>
-
-              <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
-                {syncResult.commits.map((c) => (
+              <div className="max-h-52 space-y-1.5 overflow-y-auto pr-1">
+                {ghResult.commits.map((c) => (
                   <div
                     key={c.sha}
-                    className="rounded border border-white/[0.08] bg-[#09090B] p-2.5 text-xs"
+                    className="rounded border border-white/[0.08] bg-[#09090B] p-2 text-xs"
                   >
-                    <div className="flex items-center justify-between gap-2 font-mono text-[11px]">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="rounded bg-[#141418] px-1.5 py-0.5 text-zinc-200">
-                          {c.short_sha}
-                        </span>
-                        <span className="truncate text-zinc-400">{c.author}</span>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex items-center justify-between font-mono text-[11px]">
+                      <span className="text-zinc-200">
+                        {c.short_sha} • {c.author}
+                      </span>
+                      <div className="flex items-center gap-2">
                         {c.risk_score > 0 ? (
-                          <span className="rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-400">
+                          <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-400">
                             RISK {c.risk_score}
                           </span>
                         ) : (
-                          <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-400">
+                          <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-400">
                             CLEAN
                           </span>
                         )}
-                        <a
-                          href={c.html_url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-zinc-400 hover:text-zinc-100"
-                        >
+                        <a href={c.html_url} target="_blank" rel="noreferrer" className="text-zinc-400 hover:text-white">
                           <ExternalLink className="h-3 w-3" />
                         </a>
                       </div>
                     </div>
-                    <div className="mt-1 truncate text-zinc-200">{c.message}</div>
+                    <div className="mt-0.5 truncate text-zinc-300">{c.message}</div>
                     {c.findings.length > 0 && (
-                      <div className="mt-1.5 flex items-center gap-1.5 font-mono text-[10px] text-rose-400">
+                      <div className="mt-1 flex items-center gap-1 font-mono text-[10px] text-rose-400">
                         <AlertTriangle className="h-3 w-3" />
-                        <span>{c.findings.map((f) => f.rule_id).join(", ")}</span>
+                        {c.findings.map((f) => f.rule_id).join(", ")}
                       </div>
                     )}
                   </div>
@@ -312,96 +603,31 @@ export default function IntegrationsPage() {
           )}
         </div>
 
-        {/* Right: Webhook URL + Drop-In SDK + Live Traffic Generator */}
-        <div className="space-y-4 lg:col-span-6">
-          {/* GitHub Push Webhook Endpoint */}
-          <div className="rounded-lg border border-white/[0.08] bg-[#0E0E11] p-4">
-            <div className="mb-2 flex items-center justify-between">
-              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
-                <Webhook className="h-3.5 w-3.5 text-zinc-400" />
-                GitHub Push Webhook Endpoint
-              </span>
-              <button
-                type="button"
-                onClick={() => handleCopy(webhookUrl, "wh")}
-                className="inline-flex items-center gap-1 rounded border border-white/[0.08] bg-[#09090B] px-2 py-1 text-[11px] text-zinc-300 hover:border-white/[0.2]"
-              >
-                {copiedKey === "wh" ? (
-                  <>
-                    <Check className="h-3 w-3 text-emerald-400" /> Copied
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3 w-3" /> Copy URL
-                  </>
-                )}
-              </button>
-            </div>
-            <div className="rounded border border-white/[0.06] bg-[#070709] px-3 py-2 font-mono text-xs text-zinc-200">
-              {webhookUrl}
-            </div>
-            <p className="mt-2 text-[11px] text-zinc-400">
-              Configure <code className="font-mono text-zinc-300">Content-Type: application/json</code> and optional{" "}
-              <code className="font-mono text-zinc-300">GITHUB_WEBHOOK_SECRET</code> for{" "}
-              <code className="font-mono text-zinc-300">X-Hub-Signature-256</code> verification.
-            </p>
+        <div className="rounded-lg border border-white/[0.08] bg-[#0E0E11] p-4 lg:col-span-6">
+          <div className="mb-2 flex items-center justify-between">
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
+              <Terminal className="h-3.5 w-3.5 text-zinc-400" />
+              Drop-In Python Middleware (<code className="font-mono text-zinc-300">sdk/margin_radar_client.py</code>)
+            </span>
+            <button
+              type="button"
+              onClick={() => handleCopy(SDK_SNIPPET, "sdk")}
+              className="inline-flex items-center gap-1 rounded border border-white/[0.08] bg-[#09090B] px-2 py-1 text-[11px] text-zinc-300 hover:border-white/[0.2]"
+            >
+              {copiedKey === "sdk" ? (
+                <>
+                  <Check className="h-3 w-3 text-emerald-400" /> Copied
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3 w-3" /> Copy SDK
+                </>
+              )}
+            </button>
           </div>
-
-          {/* Drop-In Python SDK */}
-          <div className="rounded-lg border border-white/[0.08] bg-[#0E0E11] p-4">
-            <div className="mb-2 flex items-center justify-between">
-              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
-                <Database className="h-3.5 w-3.5 text-zinc-400" />
-                Drop-In Telemetry SDK (<code className="font-mono text-zinc-300">sdk/margin_radar_client.py</code>)
-              </span>
-              <button
-                type="button"
-                onClick={() => handleCopy(SDK_SNIPPET, "sdk")}
-                className="inline-flex items-center gap-1 rounded border border-white/[0.08] bg-[#09090B] px-2 py-1 text-[11px] text-zinc-300 hover:border-white/[0.2]"
-              >
-                {copiedKey === "sdk" ? (
-                  <>
-                    <Check className="h-3 w-3 text-emerald-400" /> Copied
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3 w-3" /> Copy Snippet
-                  </>
-                )}
-              </button>
-            </div>
-            <pre className="overflow-x-auto rounded border border-white/[0.06] bg-[#070709] p-3 font-mono text-[11px] leading-relaxed text-zinc-300">
-              {SDK_SNIPPET}
-            </pre>
-          </div>
-
-          {/* Live Traffic Generator CLI */}
-          <div className="rounded-lg border border-white/[0.08] bg-[#0E0E11] p-4">
-            <div className="mb-2 flex items-center justify-between">
-              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
-                <Terminal className="h-3.5 w-3.5 text-zinc-400" />
-                Real SQL Traffic Generator CLI
-              </span>
-              <button
-                type="button"
-                onClick={() => handleCopy(CLI_SNIPPET, "cli")}
-                className="inline-flex items-center gap-1 rounded border border-white/[0.08] bg-[#09090B] px-2 py-1 text-[11px] text-zinc-300 hover:border-white/[0.2]"
-              >
-                {copiedKey === "cli" ? (
-                  <>
-                    <Check className="h-3 w-3 text-emerald-400" /> Copied
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3 w-3" /> Copy CLI
-                  </>
-                )}
-              </button>
-            </div>
-            <pre className="overflow-x-auto rounded border border-white/[0.06] bg-[#070709] px-3 py-2 font-mono text-[11px] text-zinc-300">
-              {CLI_SNIPPET}
-            </pre>
-          </div>
+          <pre className="overflow-x-auto rounded border border-white/[0.06] bg-[#070709] p-3 font-mono text-[11px] leading-relaxed text-zinc-300">
+            {SDK_SNIPPET}
+          </pre>
         </div>
       </div>
     </div>

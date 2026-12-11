@@ -91,6 +91,13 @@ def set_data_mode(mode: DataMode, db_path: str | None = None) -> DataMode:
     return mode
 
 
+def _normalize_source(raw: Optional[str]) -> DataSourceBadge:
+    val = (raw or "SANDBOX_SIM").strip().upper().replace(" ", "_")
+    if val in ("REAL_GITHUB", "REAL_POSTGRES", "REAL_API_STREAM", "SANDBOX_SIM"):
+        return val  # type: ignore[return-value]
+    return "SANDBOX_SIM"
+
+
 def load_connectors(db_path: str | None = None) -> list[ConnectorInfo]:
     with get_connection(db_path) as conn:
         rows = conn.execute("SELECT * FROM connector_status ORDER BY connector_id ASC").fetchall()
@@ -98,7 +105,7 @@ def load_connectors(db_path: str | None = None) -> list[ConnectorInfo]:
         ConnectorInfo(
             connector_id=str(r["connector_id"]),
             label=str(r["label"]),
-            data_source=str(r["data_source"]),
+            data_source=_normalize_source(str(r["data_source"])),
             connected=bool(r["connected"]),
             last_event_at=str(r["last_event_at"]) if r["last_event_at"] else None,
             events_count=int(r["events_count"]),
@@ -113,11 +120,11 @@ def _resolve_incident_source(
     logs_sources: list[str],
     telemetry_sources: list[str],
 ) -> DataSourceBadge:
-    candidates = [s for s in [deploy_row_source, *logs_sources, *telemetry_sources] if s]
-    for priority in ("REAL GITHUB", "REAL POSTGRES", "REAL API STREAM"):
+    candidates = [_normalize_source(s) for s in [deploy_row_source, *logs_sources, *telemetry_sources] if s]
+    for priority in ("REAL_GITHUB", "REAL_POSTGRES", "REAL_API_STREAM"):
         if priority in candidates:
             return priority  # type: ignore[return-value]
-    return "SANDBOX SIM"
+    return "SANDBOX_SIM"
 
 
 def load_frames(db_path: str | None = None) -> tuple[
@@ -684,7 +691,7 @@ def detect_and_correlate(
     }
     with get_connection(db_path) as conn:
         gh_rows = conn.execute(
-            "SELECT * FROM deploy_commits WHERE data_source = 'REAL GITHUB' AND risk_score > 0 ORDER BY timestamp DESC LIMIT 10"
+            "SELECT * FROM deploy_commits WHERE data_source IN ('REAL_GITHUB', 'REAL GITHUB') AND risk_score > 0 ORDER BY timestamp DESC LIMIT 10"
         ).fetchall()
     for gr in gh_rows:
         sha = str(gr["commit_sha"])
@@ -735,7 +742,7 @@ def detect_and_correlate(
                 category="cloud_leak",
                 severity=sev,
                 status=status,
-                data_source="REAL GITHUB",
+                data_source="REAL_GITHUB",
                 detected_at=ts_str,
                 service_name="aws-rds-prod",
                 projected_30d_burn=est_burn,
@@ -776,7 +783,7 @@ def build_dashboard_payload(
     incidents, cloud_df, tenant_df, _ = detect_and_correlate(db_path)
 
     if data_mode == "LIVE_REAL_SOURCES":
-        incidents = [inc for inc in incidents if inc.data_source != "SANDBOX SIM"]
+        incidents = [inc for inc in incidents if inc.data_source != "SANDBOX_SIM"]
 
     if synthesizer_fn is not None:
         for inc in incidents:
@@ -826,7 +833,18 @@ def build_dashboard_payload(
     # Current KPIs using last 3 hours run-rate vs baseline
     tail_hours = sorted(cloud_df["timestamp"].unique())[-3:] if not cloud_df.empty else []
     recent_cloud = cloud_df[cloud_df["timestamp"].isin(tail_hours)]
-    if not recent_cloud.empty:
+    if data_mode == "LIVE_REAL_SOURCES":
+        recent_real = recent_cloud[recent_cloud["data_source"].isin(["REAL_GITHUB", "REAL_POSTGRES", "REAL_API_STREAM"])] if "data_source" in recent_cloud.columns else recent_cloud.iloc[0:0]
+        if not recent_real.empty:
+            # Blend real service readings over nominal baseline for uninstrumented services
+            base_by_svc = recent_cloud.groupby("service_name")["baseline_cost"].mean().to_dict()
+            real_by_svc = recent_real.groupby("service_name")["cost_usd"].mean().to_dict()
+            hourly_base_avg = float(sum(base_by_svc.values()))
+            hourly_actual_avg = float(sum(real_by_svc.get(s, b) for s, b in base_by_svc.items()))
+        else:
+            hourly_base_avg = float(recent_cloud.groupby("timestamp")["baseline_cost"].sum().mean()) if not recent_cloud.empty else 0.0
+            hourly_actual_avg = hourly_base_avg
+    elif not recent_cloud.empty:
         hourly_actual_avg = float(recent_cloud.groupby("timestamp")["cost_usd"].sum().mean())
         hourly_base_avg = float(recent_cloud.groupby("timestamp")["baseline_cost"].sum().mean())
     else:
@@ -931,15 +949,15 @@ def build_dashboard_payload(
     deployments: list[DeploymentMarker] = []
     stream_events = load_stream_events(db_path=db_path, limit=50)
     if data_mode == "LIVE_REAL_SOURCES":
-        stream_events = [ev for ev in stream_events if ev.data_source != "SANDBOX SIM"]
+        stream_events = [ev for ev in stream_events if ev.data_source != "SANDBOX_SIM"]
 
     with get_connection(db_path) as conn:
         dep_rows = conn.execute(
             "SELECT commit_sha, timestamp, service_name, pr_title, author, data_source FROM deployments ORDER BY timestamp DESC LIMIT 20"
         ).fetchall()
         for dr in dep_rows:
-            d_src = str(dr["data_source"] or "SANDBOX SIM")
-            if data_mode == "LIVE_REAL_SOURCES" and d_src == "SANDBOX SIM":
+            d_src = _normalize_source(str(dr["data_source"]))
+            if data_mode == "LIVE_REAL_SOURCES" and d_src == "SANDBOX_SIM":
                 continue
             dt = _parse_iso(str(dr["timestamp"])).replace(minute=0, second=0, microsecond=0)
             hour_iso = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -951,7 +969,7 @@ def build_dashboard_payload(
                         service_name=str(dr["service_name"]),
                         pr_title=str(dr["pr_title"]),
                         author=str(dr["author"]),
-                        data_source=d_src,  # type: ignore[arg-type]
+                        data_source=d_src,
                     )
                 )
 
@@ -993,7 +1011,7 @@ def load_stream_events(db_path: str | None = None, limit: int = 50) -> list[Stre
             event_id=str(r["event_id"]),
             timestamp=str(r["timestamp"]),
             source=str(r["source"]),
-            data_source=str(r["data_source"] or "SANDBOX SIM"),  # type: ignore[arg-type]
+            data_source=_normalize_source(str(r["data_source"])),
             service=str(r["service"]),
             tenant_id=str(r["tenant_id"]) if r["tenant_id"] else None,
             tenant_name=str(r["tenant_name"]) if r["tenant_name"] else None,

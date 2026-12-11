@@ -50,7 +50,7 @@ def init_db(db_path: str | None = None) -> None:
                 query_count INTEGER NOT NULL,
                 avg_latency_ms REAL NOT NULL,
                 is_injected INTEGER NOT NULL DEFAULT 0,
-                data_source TEXT NOT NULL DEFAULT 'SANDBOX SIM'
+                data_source TEXT NOT NULL DEFAULT 'SANDBOX_SIM'
             );
             CREATE INDEX IF NOT EXISTS idx_cloud_ts_svc
                 ON cloud_telemetry(service_name, timestamp);
@@ -68,7 +68,7 @@ def init_db(db_path: str | None = None) -> None:
                 active_seats INTEGER NOT NULL,
                 licensed_seats INTEGER NOT NULL,
                 is_injected INTEGER NOT NULL DEFAULT 0,
-                data_source TEXT NOT NULL DEFAULT 'SANDBOX SIM'
+                data_source TEXT NOT NULL DEFAULT 'SANDBOX_SIM'
             );
             CREATE INDEX IF NOT EXISTS idx_tenant_ts_id
                 ON tenant_telemetry(tenant_id, timestamp);
@@ -83,7 +83,7 @@ def init_db(db_path: str | None = None) -> None:
                 diff_summary TEXT NOT NULL,
                 changed_files TEXT NOT NULL,
                 code_snippet TEXT NOT NULL,
-                data_source TEXT NOT NULL DEFAULT 'SANDBOX SIM'
+                data_source TEXT NOT NULL DEFAULT 'SANDBOX_SIM'
             );
             CREATE INDEX IF NOT EXISTS idx_deploy_ts_svc
                 ON deployments(service_name, timestamp);
@@ -99,7 +99,7 @@ def init_db(db_path: str | None = None) -> None:
                 risk_score INTEGER NOT NULL DEFAULT 0,
                 findings_json TEXT NOT NULL DEFAULT '[]',
                 html_url TEXT NOT NULL DEFAULT '',
-                data_source TEXT NOT NULL DEFAULT 'REAL GITHUB'
+                data_source TEXT NOT NULL DEFAULT 'REAL_GITHUB'
             );
 
             CREATE TABLE IF NOT EXISTS sql_api_logs (
@@ -114,7 +114,7 @@ def init_db(db_path: str | None = None) -> None:
                 error_code TEXT,
                 endpoint TEXT NOT NULL,
                 stack_hint TEXT NOT NULL,
-                data_source TEXT NOT NULL DEFAULT 'SANDBOX SIM'
+                data_source TEXT NOT NULL DEFAULT 'SANDBOX_SIM'
             );
             CREATE INDEX IF NOT EXISTS idx_logs_ts_svc
                 ON sql_api_logs(service_name, timestamp);
@@ -139,7 +139,7 @@ def init_db(db_path: str | None = None) -> None:
                 sql_query TEXT,
                 z_score REAL NOT NULL DEFAULT 0.0,
                 triggered_incident_id TEXT,
-                data_source TEXT NOT NULL DEFAULT 'SANDBOX SIM'
+                data_source TEXT NOT NULL DEFAULT 'SANDBOX_SIM'
             );
             CREATE INDEX IF NOT EXISTS idx_stream_events_ts
                 ON stream_events(timestamp DESC);
@@ -163,7 +163,11 @@ def init_db(db_path: str | None = None) -> None:
 
         # Safe column migrations for existing SQLite files
         for tbl in ("cloud_telemetry", "tenant_telemetry", "deployments", "sql_api_logs", "stream_events"):
-            _ensure_column(conn, tbl, "data_source", "TEXT NOT NULL DEFAULT 'SANDBOX SIM'")
+            _ensure_column(conn, tbl, "data_source", "TEXT NOT NULL DEFAULT 'SANDBOX_SIM'")
+
+        # Normalize any legacy space-separated source labels in SQLite
+        for tbl in ("cloud_telemetry", "tenant_telemetry", "deployments", "deploy_commits", "sql_api_logs", "stream_events", "connector_status"):
+            conn.execute(f"UPDATE {tbl} SET data_source = REPLACE(data_source, ' ', '_') WHERE data_source LIKE '% %'")
 
         # Ensure default connector rows exist
         conn.executemany(
@@ -173,9 +177,9 @@ def init_db(db_path: str | None = None) -> None:
             ) VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             [
-                ("github", "GitHub Live Connector", "REAL GITHUB", 0, None, 0, "Awaiting repo sync or push webhook"),
-                ("api_stream", "Application Telemetry SDK", "REAL API STREAM", 0, None, 0, "POST /api/v1/ingest/batch"),
-                ("postgres", "PostgreSQL Query Telemetry", "REAL POSTGRES", 0, None, 0, "Waiting for SQL query metrics"),
+                ("github", "GitHub Live Poller", "REAL_GITHUB", 0, None, 0, "Awaiting repo connect or push webhook"),
+                ("api_stream", "Application Telemetry SDK", "REAL_API_STREAM", 0, None, 0, "POST /api/v1/ingest/batch"),
+                ("postgres", "PostgreSQL pg_stat_statements", "REAL_POSTGRES", 0, None, 0, "Awaiting PostgreSQL connection"),
             ],
         )
         conn.execute(
