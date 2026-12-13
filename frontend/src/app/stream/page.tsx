@@ -3,14 +3,15 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Check, Copy, Pause, Play, Radio, Send, Terminal } from "lucide-react";
 import {
-  API_BASE,
   StreamEvent,
   fetchStreamEvents,
+  getPublicOrigin,
   ingestTelemetry,
 } from "@/lib/api";
 import { useTelemetry } from "@/components/TelemetryProvider";
 
-const CURL_SNIPPET = `curl -X POST ${API_BASE}/api/v1/ingest \\
+function buildCurlSnippet(origin: string): string {
+  return `curl -X POST ${origin}/api/v1/ingest \\
   -H "Content-Type: application/json" \\
   -d '{
     "service": "aws-rds-prod",
@@ -22,6 +23,7 @@ const CURL_SNIPPET = `curl -X POST ${API_BASE}/api/v1/ingest \\
     "commit_sha": "wh81c04",
     "code_diff": "+ WHERE metadata::text ILIKE '\''%us%'\''"
   }'`;
+}
 
 export default function LiveStreamPage() {
   const { data, toggleStream, refresh, showToast } = useTelemetry();
@@ -29,6 +31,13 @@ export default function LiveStreamPage() {
   const [sourceFilter, setSourceFilter] = useState<string>("all");
   const [copied, setCopied] = useState(false);
   const [sendingWebhook, setSendingWebhook] = useState(false);
+  const [origin, setOrigin] = useState("http://localhost:3000");
+
+  useEffect(() => {
+    setOrigin(getPublicOrigin());
+  }, []);
+
+  const curlSnippet = buildCurlSnippet(origin);
 
   const loadEvents = useCallback(async () => {
     try {
@@ -47,7 +56,7 @@ export default function LiveStreamPage() {
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard.writeText(CURL_SNIPPET);
+      await navigator.clipboard.writeText(curlSnippet);
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
     } catch {
@@ -165,7 +174,7 @@ export default function LiveStreamPage() {
             </button>
           </div>
           <pre className="overflow-x-auto rounded border border-white/[0.06] bg-[#070709] p-3 font-mono text-[11px] leading-relaxed text-zinc-300">
-            {CURL_SNIPPET}
+            {curlSnippet}
           </pre>
         </div>
       </div>

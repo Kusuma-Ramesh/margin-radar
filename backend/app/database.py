@@ -7,15 +7,27 @@ from pathlib import Path
 from typing import Iterator
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "margin_radar.db"
+VERCEL_TMP_DB_PATH = Path("/tmp/margin_radar.db")
+
+
+def is_vercel_runtime() -> bool:
+    return bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV"))
 
 
 def get_db_path() -> str:
-    return os.environ.get("MARGIN_RADAR_DB_PATH", str(DEFAULT_DB_PATH))
+    explicit = os.environ.get("MARGIN_RADAR_DB_PATH")
+    if explicit:
+        return explicit
+    if is_vercel_runtime() or not os.access(DEFAULT_DB_PATH.parent, os.W_OK):
+        return str(VERCEL_TMP_DB_PATH)
+    return str(DEFAULT_DB_PATH)
 
 
 @contextmanager
 def get_connection(db_path: str | None = None) -> Iterator[sqlite3.Connection]:
     path = db_path or get_db_path()
+    if path != ":memory:":
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")

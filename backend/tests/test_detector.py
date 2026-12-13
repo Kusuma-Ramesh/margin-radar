@@ -527,3 +527,15 @@ def test_live_real_default_mode_and_live_probe(temp_db: str) -> None:
     rst_ov = reset_environment()
     assert rst_ov.data_mode == "LIVE_REAL_SOURCES"
     assert rst_ov.incidents == []
+
+
+def test_vercel_runtime_tmp_db_path_and_entrypoint(monkeypatch) -> None:
+    import main as root_main
+    from app.database import get_db_path, is_vercel_runtime
+
+    assert root_main.app is app
+
+    monkeypatch.delenv("MARGIN_RADAR_DB_PATH", raising=False)
+    monkeypatch.setenv("VERCEL", "1")
+    assert is_vercel_runtime() is True
+    assert get_db_path().replace("\\", "/").endswith("/tmp/margin_radar.db")

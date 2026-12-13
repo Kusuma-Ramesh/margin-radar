@@ -27,7 +27,7 @@ from .connectors.postgres_collector import (
     get_postgres_status,
 )
 from .connectors.telemetry_sdk import process_batch_ingest
-from .database import get_connection, get_default_data_mode, init_db
+from .database import get_connection, get_default_data_mode, init_db, is_vercel_runtime
 from .detector import (
     analyze_sql_and_diff,
     build_dashboard_payload,
@@ -87,6 +87,7 @@ _STREAM_STATE = {
 }
 _STREAM_TASK: Optional[asyncio.Task] = None
 _STARTUP_GH_TASK: Optional[asyncio.Task] = None
+_VERCEL_COLD_GH_SYNCED = False
 
 _SELF_TELEMETRY_SKIP_PATHS = {
     "/api/health",
@@ -139,18 +140,56 @@ async def _startup_connect_github(repo: str) -> None:
         pass
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
-    global _STREAM_TASK, _STARTUP_GH_TASK
+def _ensure_runtime_ready() -> None:
     init_db()
     if not is_db_seeded():
         # Clean baseline with zero fake SANDBOX_SIM incidents on startup
         seed_telemetry(include_default_incidents=False)
-    _STREAM_TASK = asyncio.create_task(_stream_worker_loop())
+
+
+async def _sync_default_github_once() -> None:
+    global _VERCEL_COLD_GH_SYNCED
+    if _VERCEL_COLD_GH_SYNCED:
+        return
+    _VERCEL_COLD_GH_SYNCED = True
+    default_repo = os.environ.get("DEFAULT_GITHUB_REPO", "Kusuma-Ramesh/margin-radar").strip()
+    if not default_repo:
+        return
+    try:
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM deploy_commits WHERE data_source = 'REAL_GITHUB'"
+            ).fetchone()
+            if row and int(row["cnt"] or 0) > 0:
+                return
+        await asyncio.wait_for(
+            sync_github_repo_commits(
+                default_repo,
+                max_commits=5,
+                target_service="aws-rds-prod",
+            ),
+            timeout=4.5,
+        )
+        clear_synthesis_cache()
+    except Exception:
+        # Resilient when offline or GitHub API throttled on cold start
+        pass
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global _STREAM_TASK, _STARTUP_GH_TASK
+    _ensure_runtime_ready()
 
     default_repo = os.environ.get("DEFAULT_GITHUB_REPO", "Kusuma-Ramesh/margin-radar").strip()
-    if default_repo:
-        _STARTUP_GH_TASK = asyncio.create_task(_startup_connect_github(default_repo))
+    if is_vercel_runtime():
+        # Serverless functions suspend background loops between HTTP calls;
+        # seed initial real GitHub commits synchronously within a strict timeout.
+        await _sync_default_github_once()
+    else:
+        _STREAM_TASK = asyncio.create_task(_stream_worker_loop())
+        if default_repo:
+            _STARTUP_GH_TASK = asyncio.create_task(_startup_connect_github(default_repo))
 
     try:
         yield
@@ -245,8 +284,7 @@ def health_check() -> dict[str, str]:
 
 @app.get("/api/overview", response_model=DashboardResponse)
 def get_overview() -> DashboardResponse:
-    if not is_db_seeded():
-        seed_telemetry(include_default_incidents=False)
+    _ensure_runtime_ready()
     return build_dashboard_payload(
         synthesizer_fn=synthesize_remediation,
         stream_status=_current_stream_status(),

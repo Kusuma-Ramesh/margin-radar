@@ -19,7 +19,6 @@ import {
   Webhook,
 } from "lucide-react";
 import {
-  API_BASE,
   GitHubStatusResponse,
   GitHubSyncResponse,
   PostgresStatusResponse,
@@ -29,19 +28,22 @@ import {
   disconnectPostgres,
   fetchGitHubStatus,
   fetchPostgresStatus,
+  getPublicOrigin,
 } from "@/lib/api";
 import { useTelemetry } from "@/components/TelemetryProvider";
 
-const SDK_SNIPPET = `from sdk.margin_radar_client import MarginRadarClient, fastapi_margin_middleware
+function buildSdkSnippet(origin: string): string {
+  return `from sdk.margin_radar_client import MarginRadarClient, fastapi_margin_middleware
 
 mr = MarginRadarClient(
-    base_url="${API_BASE}",
+    base_url="${origin}",
     service="aws-rds-prod",
     flush_interval_sec=2.0,
     source_label="REAL_API_STREAM",
 )
 
 app.middleware("http")(fastapi_margin_middleware(mr))`;
+}
 
 const TARGET_SERVICE_CMD = `backend\\.venv\\Scripts\\uvicorn scripts.real_target_service:app --port 8001`;
 const LOAD_RUNNER_CMD = `backend\\.venv\\Scripts\\python scripts\\run_real_traffic.py --mode degrade --rounds 6`;
@@ -72,6 +74,11 @@ export default function IntegrationsPage() {
 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [, setClockTick] = useState(0);
+  const [origin, setOrigin] = useState("http://localhost:3000");
+
+  useEffect(() => {
+    setOrigin(getPublicOrigin());
+  }, []);
 
   const loadStatuses = useCallback(async () => {
     try {
@@ -94,7 +101,8 @@ export default function IntegrationsPage() {
   const dataMode = data?.data_mode ?? "LIVE_REAL_SOURCES";
   const connectors = data?.connectors ?? [];
   const apiConnector = connectors.find((c) => c.connector_id === "api_stream");
-  const webhookUrl = `${API_BASE}/api/webhooks/github`;
+  const webhookUrl = `${origin}/api/webhooks/github`;
+  const sdkSnippet = buildSdkSnippet(origin);
 
   const ghCountdown = secondsUntil(ghStatus?.next_poll_at ?? null);
   const pgCountdown = secondsUntil(pgStatus?.next_poll_at ?? null);
@@ -611,7 +619,7 @@ export default function IntegrationsPage() {
             </span>
             <button
               type="button"
-              onClick={() => handleCopy(SDK_SNIPPET, "sdk")}
+              onClick={() => handleCopy(sdkSnippet, "sdk")}
               className="inline-flex items-center gap-1 rounded border border-white/[0.08] bg-[#09090B] px-2 py-1 text-[11px] text-zinc-300 hover:border-white/[0.2]"
             >
               {copiedKey === "sdk" ? (
@@ -626,7 +634,7 @@ export default function IntegrationsPage() {
             </button>
           </div>
           <pre className="overflow-x-auto rounded border border-white/[0.06] bg-[#070709] p-3 font-mono text-[11px] leading-relaxed text-zinc-300">
-            {SDK_SNIPPET}
+            {sdkSnippet}
           </pre>
         </div>
       </div>

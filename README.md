@@ -119,10 +119,15 @@ MarginRadar can run against real live data sources alongside (or instead of) the
 2. **Real PostgreSQL `pg_stat_statements` Poller (10s) & GitHub 30s Poller:**
    - Open [http://localhost:3000/integrations](http://localhost:3000/integrations), connect any PostgreSQL/Neon/Supabase DSN or public GitHub `owner/repo`, and switch the top header mode toggle to **`LIVE_REAL`**.
 
-### 4. Deploy Publicly on Render + Vercel (`LIVE_REAL` Mode)
+### 4. Deploy All-in-One on Vercel (Single Project — No Render Needed)
 
-- **Backend (Render):** Use the included [render.yaml](render.yaml) blueprint (`DEFAULT_MODE=LIVE_REAL`, `DEFAULT_GITHUB_REPO=Kusuma-Ramesh/margin-radar`). Add optional `GITHUB_TOKEN`, `GITHUB_WEBHOOK_SECRET`, or `GEMINI_API_KEY` in the Render dashboard.
-- **Frontend (Vercel):** Import the repository with **Root Directory** set to `frontend` and set `NEXT_PUBLIC_API_URL` (defaulted in [frontend/.env.production](frontend/.env.production)) to your Render service URL.
+MarginRadar uses [vercel.json](vercel.json) (Vercel Services) so a single Vercel project builds and serves **both** the Next.js UI (`frontend/`) and FastAPI Python backend (`backend/main.py` at `/api/*`) on the same `.vercel.app` URL:
+
+1. Go to [vercel.com/new](https://vercel.com/new) and import `Kusuma-Ramesh/margin-radar`.
+2. Keep **Root Directory** as `.` (repository root) and click **Deploy**.
+3. Optional environment variables in Vercel Project Settings: `GITHUB_TOKEN`, `GITHUB_WEBHOOK_SECRET`, `GEMINI_API_KEY`, or `DEFAULT_GITHUB_REPO` (defaults to `Kusuma-Ramesh/margin-radar` in `LIVE_REAL` mode).
+
+> **Optional Local 1-Command Launcher:** Run `.\start.ps1` on Windows to start both backend (`:8000`) and frontend (`:3000`) and open the dashboard automatically. Separate Render deployment also remains supported via [render.yaml](render.yaml).
 
 ### 5. Run Backend Tests
 
