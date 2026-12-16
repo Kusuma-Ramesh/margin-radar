@@ -61,12 +61,10 @@ def evaluate_pg_stat_rows(
     Returns (queries_evaluated, spikes_detected).
     """
     init_db(db_path)
-    if not is_db_seeded(db_path):
-        seed_telemetry(db_path=db_path)
 
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     svc_def = next((s for s in SERVICES if s["service_name"] == target_service), SERVICES[0])
-    base_cost = float(svc_def["base_cost"])
+    base_cost = float(svc_def["base_cost"]) if target_service == svc_def["service_name"] else 40.0
 
     total_io_burn_delta = 0.0
     max_exec_ms = 0.0
@@ -127,8 +125,12 @@ def evaluate_pg_stat_rows(
 
     with get_connection(db_path) as conn:
         row = conn.execute("SELECT MAX(timestamp) AS max_ts FROM cloud_telemetry").fetchone()
-        latest_ts_str = str(row["max_ts"])
-        latest_ts = datetime.fromisoformat(latest_ts_str.replace("Z", "+00:00"))
+        if row and row["max_ts"]:
+            latest_ts_str = str(row["max_ts"])
+            latest_ts = datetime.fromisoformat(latest_ts_str.replace("Z", "+00:00"))
+        else:
+            latest_ts = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+            latest_ts_str = latest_ts.strftime("%Y-%m-%dT%H:%M:%SZ")
         window_ts = [
             (latest_ts - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
             latest_ts_str,
@@ -144,14 +146,29 @@ def evaluate_pg_stat_rows(
             is_inj = 0
 
         for ts_str in window_ts:
-            conn.execute(
-                """
-                UPDATE cloud_telemetry
-                SET cost_usd = ?, cpu_pct = ?, avg_latency_ms = ?, is_injected = ?, data_source = 'REAL_POSTGRES'
-                WHERE timestamp = ? AND service_name = ?
-                """,
-                (hourly_cost, cpu_pct, round(max_exec_ms, 1), is_inj, ts_str, target_service),
-            )
+            existing = conn.execute(
+                "SELECT id FROM cloud_telemetry WHERE timestamp = ? AND service_name = ?",
+                (ts_str, target_service),
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE cloud_telemetry
+                    SET cost_usd = ?, cpu_pct = ?, avg_latency_ms = ?, is_injected = ?, data_source = 'REAL_POSTGRES'
+                    WHERE id = ?
+                    """,
+                    (hourly_cost, cpu_pct, round(max_exec_ms, 1), is_inj, existing["id"]),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO cloud_telemetry (
+                        timestamp, service_name, resource_id, cost_usd, cpu_pct,
+                        query_count, avg_latency_ms, is_injected, data_source
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'REAL_POSTGRES')
+                    """,
+                    (ts_str, target_service, f"{target_service}-pg", hourly_cost, cpu_pct, max(100, sum(int(r.get("calls") or 0) for r in rows)), round(max_exec_ms, 1), is_inj),
+                )
 
         for sp in spikes[:5]:
             err_code = sp["findings"][0].rule_id if sp["findings"] else "PG_IO_LATENCY_SPIKE"

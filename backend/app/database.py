@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -177,6 +178,22 @@ def init_db(db_path: str | None = None) -> None:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS monitored_endpoints (
+                endpoint_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                url TEXT NOT NULL,
+                service_name TEXT NOT NULL,
+                tenant_id TEXT,
+                tenant_name TEXT,
+                arr_usd REAL NOT NULL DEFAULT 120000.0,
+                sla_ms REAL NOT NULL DEFAULT 800.0,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_status_code INTEGER,
+                last_latency_ms REAL,
+                last_checked_at TEXT,
+                last_error TEXT
+            );
             """
         )
 
@@ -199,15 +216,50 @@ def init_db(db_path: str | None = None) -> None:
                 ("github", "GitHub Live Poller", "REAL_GITHUB", 0, None, 0, "Awaiting repo connect or push webhook"),
                 ("api_stream", "Application Telemetry SDK", "REAL_API_STREAM", 0, None, 0, "POST /api/v1/ingest/batch"),
                 ("postgres", "PostgreSQL pg_stat_statements", "REAL_POSTGRES", 0, None, 0, "Awaiting PostgreSQL connection"),
+                ("endpoint_monitor", "Live Endpoint & SLA Probe", "REAL_API_STREAM", 0, None, 0, "Awaiting monitored URLs"),
             ],
         )
-        conn.execute(
-            "INSERT OR IGNORE INTO app_settings (key, value) VALUES ('data_mode', ?)",
-            (get_default_data_mode(),),
+        default_org = os.environ.get("DEFAULT_ORG_NAME", "Your Organization").strip() or "Your Organization"
+        default_env = os.environ.get("DEFAULT_ENVIRONMENT", "production").strip() or "production"
+        default_api_key = os.environ.get("MARGIN_RADAR_API_KEY", "").strip()
+        default_key_hash = hashlib.sha256(default_api_key.encode("utf-8")).hexdigest() if default_api_key else ""
+        default_key_preview = (
+            f"{default_api_key[:10]}...{default_api_key[-4:]}"
+            if len(default_api_key) > 12
+            else ("***" if default_api_key else "")
         )
+        conn.executemany(
+            "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)",
+            [
+                ("data_mode", get_default_data_mode()),
+                ("org_name", default_org),
+                ("environment", default_env),
+                ("ingest_api_key_hash", default_key_hash),
+                ("ingest_api_key_preview", default_key_preview),
+                ("enforce_ingest_key", "1" if default_api_key else "0"),
+                ("admin_passcode_hash", ""),
+            ],
+        )
+        # Migrate any legacy plaintext ingest_api_key to SHA-256 hash and clear plaintext
+        legacy_row = conn.execute(
+            "SELECT value FROM app_settings WHERE key = 'ingest_api_key'"
+        ).fetchone()
+        if legacy_row and str(legacy_row["value"]).strip():
+            raw_legacy = str(legacy_row["value"]).strip()
+            legacy_hash = hashlib.sha256(raw_legacy.encode("utf-8")).hexdigest()
+            legacy_prev = f"{raw_legacy[:10]}...{raw_legacy[-4:]}" if len(raw_legacy) > 12 else "***"
+            conn.execute(
+                "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('ingest_api_key_hash', ?)",
+                (legacy_hash,),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('ingest_api_key_preview', ?)",
+                (legacy_prev,),
+            )
+            conn.execute("DELETE FROM app_settings WHERE key = 'ingest_api_key'")
 
 
-def clear_all_data(db_path: str | None = None) -> None:
+def clear_all_data(db_path: str | None = None, include_endpoints: bool = False) -> None:
     with get_connection(db_path) as conn:
         conn.executescript(
             """
@@ -221,3 +273,5 @@ def clear_all_data(db_path: str | None = None) -> None:
             UPDATE connector_status SET connected = 0, last_event_at = NULL, events_count = 0;
             """
         )
+        if include_endpoints:
+            conn.execute("DELETE FROM monitored_endpoints")

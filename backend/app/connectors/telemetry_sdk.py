@@ -8,7 +8,7 @@ import numpy as np
 
 from ..database import get_connection, init_db
 from ..schemas import BatchIngestRequest, DataSourceBadge, StaticFinding
-from ..simulator import SERVICES, TENANTS, is_db_seeded, seed_telemetry
+from ..simulator import SERVICES, TENANTS
 from ..sql_analyzer import analyze_sql_and_diff
 
 
@@ -19,11 +19,9 @@ def process_batch_ingest(
     """
     Aggregates and persists real application request logs (latency, status codes,
     SQL queries, rows_scanned) and infrastructure metrics into SQLite with
-    explicit data_source provenance ('REAL API STREAM' or 'REAL POSTGRES').
+    explicit data_source provenance ('REAL_API_STREAM' or 'REAL_POSTGRES').
     """
     init_db(db_path)
-    if not is_db_seeded(db_path):
-        seed_telemetry(db_path=db_path)
 
     has_sql = any(bool(item.sql_query and item.sql_query.strip()) for item in req.api_logs)
     source_badge: DataSourceBadge = req.source_label or (
@@ -36,8 +34,12 @@ def process_batch_ingest(
 
     with get_connection(db_path) as conn:
         row = conn.execute("SELECT MAX(timestamp) AS max_ts FROM cloud_telemetry").fetchone()
-        latest_ts_str = str(row["max_ts"])
-        latest_ts = datetime.fromisoformat(latest_ts_str.replace("Z", "+00:00"))
+        if row and row["max_ts"]:
+            latest_ts_str = str(row["max_ts"])
+            latest_ts = datetime.fromisoformat(latest_ts_str.replace("Z", "+00:00"))
+        else:
+            latest_ts = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+            latest_ts_str = latest_ts.strftime("%Y-%m-%dT%H:%M:%SZ")
         window_ts = [
             (latest_ts - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
             latest_ts_str,
@@ -120,55 +122,46 @@ def process_batch_ingest(
                 req_volume = max(len(items) * 250, ten_def["base_requests"] if ten_def else 18000)
                 is_anom = 1 if (err_rate_pct >= 2.5 or p95_ms >= 650.0) else 0
 
-                # Ensure new external tenants have historical baseline rows so rolling z-score works
-                hist_cnt = conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM tenant_telemetry WHERE tenant_id = ?",
-                    (tid,),
-                ).fetchone()
-                if not hist_cnt or int(hist_cnt["cnt"]) == 0:
-                    ts_list = [
-                        r["timestamp"]
-                        for r in conn.execute(
-                            "SELECT DISTINCT timestamp FROM cloud_telemetry ORDER BY timestamp ASC"
-                        ).fetchall()
-                    ]
-                    baseline_rows = [
-                        (
-                            t_str,
-                            tid,
-                            t_name,
-                            arr_usd,
-                            tier,
-                            24000,
-                            0.18,
-                            175.0,
-                            int(licensed * 0.88),
-                            licensed,
-                            0,
-                            source_badge,
-                        )
-                        for t_str in ts_list
-                    ]
-                    conn.executemany(
-                        """
-                        INSERT INTO tenant_telemetry (
-                            timestamp, tenant_id, tenant_name, arr_usd, tier, api_requests,
-                            error_rate_pct, p95_latency_ms, active_seats, licensed_seats, is_injected, data_source
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        baseline_rows,
-                    )
-
+                # Upsert real tenant metrics directly for the active window without polluting
+                # real workspaces with synthetic baseline rows
                 for ts_str in window_ts:
-                    conn.execute(
-                        """
-                        UPDATE tenant_telemetry
-                        SET error_rate_pct = ?, p95_latency_ms = ?, api_requests = ?,
-                            is_injected = ?, data_source = ?
-                        WHERE timestamp = ? AND tenant_id = ?
-                        """,
-                        (err_rate_pct, round(p95_ms, 1), req_volume, is_anom, source_badge, ts_str, tid),
-                    )
+                    existing_ten = conn.execute(
+                        "SELECT id FROM tenant_telemetry WHERE timestamp = ? AND tenant_id = ?",
+                        (ts_str, tid),
+                    ).fetchone()
+                    if existing_ten:
+                        conn.execute(
+                            """
+                            UPDATE tenant_telemetry
+                            SET tenant_name = ?, arr_usd = ?, tier = ?, error_rate_pct = ?,
+                                p95_latency_ms = ?, api_requests = ?, is_injected = ?, data_source = ?
+                            WHERE id = ?
+                            """,
+                            (t_name, arr_usd, tier, err_rate_pct, round(p95_ms, 1), req_volume, is_anom, source_badge, existing_ten["id"]),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            INSERT INTO tenant_telemetry (
+                                timestamp, tenant_id, tenant_name, arr_usd, tier, api_requests,
+                                error_rate_pct, p95_latency_ms, active_seats, licensed_seats, is_injected, data_source
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                ts_str,
+                                tid,
+                                t_name,
+                                arr_usd,
+                                tier,
+                                req_volume,
+                                err_rate_pct,
+                                round(p95_ms, 1),
+                                int(licensed * (0.58 if is_anom else 0.90)),
+                                licensed,
+                                is_anom,
+                                source_badge,
+                            ),
+                        )
 
                 # Analyze SQL queries & record logs/stream events
                 for item in items:

@@ -14,13 +14,15 @@ import {
   GitBranch,
   Globe,
   LayoutDashboard,
+  Lock,
+  LogOut,
   Pause,
   Play,
   PlugZap,
-  Radar,
   Radio,
   RotateCcw,
   Search,
+  ShieldAlert,
   SlidersHorizontal,
   TerminalSquare,
   Webhook,
@@ -60,17 +62,94 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     isInjecting,
     isResetting,
     setCommandPaletteOpen,
+    authRequired,
+    authenticated,
+    authError,
+    unlockWorkspace,
+    lockSignOut,
   } = useTelemetry();
 
   const [collapsed, setCollapsed] = useState(false);
   const [demoMenuOpen, setDemoMenuOpen] = useState(false);
   const [customModalOpen, setCustomModalOpen] = useState(false);
   const [connectModalOpen, setConnectModalOpen] = useState(false);
+  const [passcodeInput, setPasscodeInput] = useState("");
+  const [unlocking, setUnlocking] = useState(false);
 
   const streamActive = data?.stream_status?.active ?? true;
   const dataMode = data?.data_mode ?? "LIVE_REAL_SOURCES";
   const latencyMs = data?.stream_status?.detector_latency_ms ?? 0;
   const pageTitle = PAGE_TITLES[pathname] ?? "Command Center";
+
+  if (authRequired && !authenticated) {
+    const handleUnlock = async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!passcodeInput.trim()) return;
+      setUnlocking(true);
+      try {
+        await unlockWorkspace(passcodeInput.trim());
+        setPasscodeInput("");
+      } finally {
+        setUnlocking(false);
+      }
+    };
+
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#09090B] px-4 text-zinc-100">
+        <div className="w-full max-w-sm rounded-xl border border-white/[0.08] bg-[#0E0E11] p-6 shadow-2xl">
+          <div className="flex items-center gap-3">
+            <img
+              src="/logo.png"
+              alt="MarginRadar"
+              width={36}
+              height={36}
+              className="h-9 w-9 shrink-0 rounded-lg object-cover ring-1 ring-white/[0.12]"
+            />
+            <div>
+              <h1 className="flex items-center gap-1.5 text-sm font-semibold tracking-tight text-zinc-100">
+                <Lock className="h-3.5 w-3.5 text-emerald-400" />
+                MarginRadar Workspace Locked
+              </h1>
+              <p className="text-[11px] text-zinc-400">
+                Enter your organization admin passcode to continue.
+              </p>
+            </div>
+          </div>
+
+          <form onSubmit={handleUnlock} className="mt-5 space-y-3">
+            <div>
+              <label className="mb-1 block font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+                Admin Passcode
+              </label>
+              <input
+                type="password"
+                autoFocus
+                value={passcodeInput}
+                onChange={(e) => setPasscodeInput(e.target.value)}
+                placeholder="••••••••"
+                className="w-full rounded-md border border-white/[0.1] bg-[#09090B] px-3 py-2 font-mono text-xs text-zinc-100 focus:border-white/[0.3] focus:outline-none"
+              />
+            </div>
+
+            {authError && (
+              <div className="flex items-center gap-1.5 rounded border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300">
+                <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                <span>{authError}</span>
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={unlocking || !passcodeInput.trim()}
+              className="w-full rounded-md bg-zinc-100 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-white disabled:opacity-60"
+            >
+              {unlocking ? "Verifying..." : "Unlock Workspace"}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex min-h-screen bg-[#09090B] text-zinc-100">
@@ -83,9 +162,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         {/* Brand Header (48px) */}
         <div className="flex h-[48px] items-center justify-between border-b border-white/[0.08] px-3">
           <Link href="/" className="flex items-center gap-2 overflow-hidden">
-            <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded border border-white/[0.12] bg-[#141418] text-zinc-100">
-              <Radar className="h-3.5 w-3.5" />
-            </div>
+            <img
+              src="/logo.png"
+              alt="MarginRadar"
+              width={24}
+              height={24}
+              className="h-6 w-6 shrink-0 rounded-md object-cover ring-1 ring-white/[0.12]"
+            />
             {!collapsed && (
               <div className="min-w-0">
                 <div className="truncate text-[13px] font-semibold tracking-tight text-zinc-100">
@@ -175,35 +258,36 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       {/* Main Workspace */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Clean Production Header (48px) */}
-        <header className="sticky top-0 z-30 flex h-[48px] items-center justify-between border-b border-white/[0.08] bg-[#09090B]/90 px-4 backdrop-blur-md lg:px-6">
-          <div className="flex items-center gap-2 text-xs">
-            <span className="hidden items-center gap-1.5 rounded border border-white/[0.08] bg-[#0E0E11] px-2 py-0.5 font-mono text-[11px] text-zinc-300 sm:inline-flex">
-              Acme Cloud · prod-us-east-1
+        <header className="sticky top-0 z-30 flex h-[48px] items-center justify-between gap-2 border-b border-white/[0.08] bg-[#09090B]/90 px-3 backdrop-blur-md lg:px-6">
+          <div className="flex min-w-0 items-center gap-2 text-xs">
+            <span className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap rounded border border-white/[0.08] bg-[#0E0E11] px-2 py-0.5 font-mono text-[11px] text-zinc-300 xl:inline-flex">
+              {data?.org_config?.org_name ?? "Your Organization"} · {data?.org_config?.environment ?? "production"}
             </span>
-            <span className="hidden text-zinc-600 sm:inline">/</span>
-            <span className="font-medium text-zinc-100">{pageTitle}</span>
+            <span className="hidden shrink-0 text-zinc-600 xl:inline">/</span>
+            <span className="truncate whitespace-nowrap font-medium text-zinc-100">{pageTitle}</span>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5 lg:gap-2">
             {/* Compact Cmd+K Search */}
             <button
               type="button"
               onClick={() => setCommandPaletteOpen(true)}
-              className="hidden items-center gap-2 rounded-md border border-white/[0.08] bg-[#0E0E11] px-2.5 py-1 text-xs text-zinc-400 transition hover:border-white/[0.16] hover:text-zinc-200 md:inline-flex"
+              aria-label="Open command search"
+              className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.08] bg-[#0E0E11] px-2 py-1 text-xs text-zinc-400 transition hover:border-white/[0.16] hover:text-zinc-200 md:inline-flex"
             >
-              <Search className="h-3 w-3" />
-              <span>Search</span>
+              <Search className="h-3 w-3 shrink-0" />
+              <span className="hidden xl:inline">Search</span>
               <kbd className="rounded border border-white/[0.08] bg-[#09090B] px-1 py-0.5 font-mono text-[9px] text-zinc-400">
                 ⌘K
               </kbd>
             </button>
 
             {/* Data Mode Switcher (LIVE_REAL_SOURCES vs DEMO_SANDBOX) */}
-            <div className="hidden items-center rounded-md border border-white/[0.08] bg-[#0E0E11] p-0.5 font-mono text-[10px] xl:flex">
+            <div className="hidden shrink-0 items-center whitespace-nowrap rounded-md border border-white/[0.08] bg-[#0E0E11] p-0.5 font-mono text-[10px] lg:flex">
               <button
                 type="button"
                 onClick={() => setDataMode("LIVE_REAL_SOURCES")}
-                className={`rounded px-2 py-0.5 transition ${
+                className={`whitespace-nowrap rounded px-2 py-0.5 transition ${
                   dataMode === "LIVE_REAL_SOURCES"
                     ? "bg-emerald-500/15 text-emerald-400"
                     : "text-zinc-500 hover:text-zinc-300"
@@ -214,13 +298,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <button
                 type="button"
                 onClick={() => setDataMode("DEMO_SANDBOX")}
-                className={`rounded px-2 py-0.5 transition ${
+                className={`whitespace-nowrap rounded px-2 py-0.5 transition ${
                   dataMode === "DEMO_SANDBOX"
                     ? "bg-[#141418] text-zinc-200"
                     : "text-zinc-500 hover:text-zinc-300"
                 }`}
               >
-                DEMO_SANDBOX
+                DEMO
               </button>
             </div>
 
@@ -228,7 +312,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <button
               type="button"
               onClick={toggleStream}
-              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-[11px] transition ${
+              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2 py-1 font-mono text-[11px] transition ${
                 streamActive
                   ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/15"
                   : "border-white/[0.08] bg-[#0E0E11] text-zinc-400 hover:text-zinc-200"
@@ -236,13 +320,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             >
               {streamActive ? (
                 <>
-                  <Pause className="h-3 w-3" />
-                  <span>Live Stream</span>
+                  <Pause className="h-3 w-3 shrink-0" />
+                  <span className="hidden sm:inline">Live</span>
+                  <span className="hidden xl:inline">Stream</span>
                 </>
               ) : (
                 <>
-                  <Play className="h-3 w-3" />
-                  <span>Paused</span>
+                  <Play className="h-3 w-3 shrink-0" />
+                  <span className="hidden sm:inline">Paused</span>
                 </>
               )}
             </button>
@@ -251,23 +336,30 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <button
               type="button"
               onClick={() => setConnectModalOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-md bg-zinc-100 px-3 py-1 text-xs font-medium text-zinc-950 transition hover:bg-white"
+              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-zinc-100 px-2.5 py-1 text-xs font-medium text-zinc-950 transition hover:bg-white"
             >
-              <GitBranch className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Connect Real Repo / Data</span>
+              <GitBranch className="h-3.5 w-3.5 shrink-0" />
+              <span className="hidden xl:inline">Connect Real Repo / Data</span>
+              <span className="hidden sm:inline xl:hidden">Connect Repo</span>
               <span className="sm:hidden">Connect</span>
             </button>
 
             {/* Discreet Demo Scenarios Ghost Dropdown */}
-            <div className="relative">
+            <div className="relative shrink-0">
               <button
                 type="button"
                 disabled={isInjecting}
                 onClick={() => setDemoMenuOpen((o) => !o)}
-                className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-transparent px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:bg-[#141418] hover:text-zinc-100 disabled:opacity-50"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-white/[0.08] bg-transparent px-2 py-1 text-xs font-medium text-zinc-300 transition hover:bg-[#141418] hover:text-zinc-100 disabled:opacity-50"
               >
-                <span>{isInjecting ? "Injecting..." : "Demo Scenarios"}</span>
-                <ChevronDown className="h-3.5 w-3.5 text-zinc-500" />
+                <span className="hidden sm:inline">
+                  {isInjecting ? "Injecting..." : "Demo"}
+                </span>
+                <span className="hidden xl:inline">
+                  {isInjecting ? "" : "Scenarios"}
+                </span>
+                <span className="sm:hidden">Demo</span>
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
               </button>
 
               {demoMenuOpen && (
@@ -377,10 +469,21 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               onClick={resetDemo}
               disabled={isResetting}
               title="Reset baseline telemetry"
-              className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-transparent px-2 py-1 text-xs text-zinc-400 transition hover:bg-[#141418] hover:text-zinc-200 disabled:opacity-50"
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-white/[0.08] bg-transparent px-2 py-1 text-xs text-zinc-400 transition hover:bg-[#141418] hover:text-zinc-200 disabled:opacity-50"
             >
               <RotateCcw className="h-3.5 w-3.5" />
             </button>
+
+            {authRequired && (
+              <button
+                type="button"
+                onClick={lockSignOut}
+                title="Lock workspace"
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-white/[0.08] bg-transparent px-2 py-1 text-xs text-zinc-400 transition hover:bg-[#141418] hover:text-rose-300"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         </header>
 

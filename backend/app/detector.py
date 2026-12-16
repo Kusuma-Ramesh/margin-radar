@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import tempfile
 import time
@@ -12,7 +13,7 @@ from typing import Any, Optional
 import numpy as np
 import pandas as pd
 
-from .database import get_connection, get_default_data_mode
+from .database import get_connection, get_db_path, get_default_data_mode, is_vercel_runtime
 from .schemas import (
     AnalyzeResponse,
     BenchmarkResponse,
@@ -30,6 +31,8 @@ from .schemas import (
     IncidentCategory,
     IncidentStatus,
     KpiSummary,
+    MonitoredEndpointInfo,
+    OrgConfigResponse,
     ServiceSummary,
     SeverityLevel,
     StaticFinding,
@@ -130,21 +133,76 @@ def _resolve_incident_source(
     return "SANDBOX_SIM"
 
 
-def load_frames(db_path: str | None = None) -> tuple[
-    pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, dict[str, dict[str, Any]]
-]:
+def load_org_config(db_path: str | None = None) -> OrgConfigResponse:
+    from .security import is_admin_auth_required, mask_api_key
+
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT key, value FROM app_settings
+            WHERE key IN ('org_name', 'environment', 'ingest_api_key_hash', 'ingest_api_key_preview', 'enforce_ingest_key')
+            """
+        ).fetchall()
+    kv = {str(r["key"]): str(r["value"]) for r in rows}
+    env_key = os.environ.get("MARGIN_RADAR_API_KEY", "").strip()
+    key_configured = bool(env_key or kv.get("ingest_api_key_hash", "").strip())
+    masked = mask_api_key(env_key) if env_key else (kv.get("ingest_api_key_preview", "").strip() or None)
+    ephemeral = is_vercel_runtime() and not db_path
+    storage_backend = "vercel_tmp_sqlite" if ephemeral else f"sqlite ({Path(db_path or get_db_path()).name})"
+    return OrgConfigResponse(
+        org_name=kv.get("org_name") or "Your Organization",
+        environment=kv.get("environment") or "production",
+        ingest_api_key_configured=key_configured,
+        masked_ingest_api_key=masked if key_configured else None,
+        enforce_ingest_key=(kv.get("enforce_ingest_key", "0") == "1" or bool(env_key)) and key_configured,
+        admin_auth_required=is_admin_auth_required(db_path),
+        storage_backend=storage_backend,
+        is_ephemeral_storage=ephemeral,
+    )
+
+
+def load_monitored_endpoints(db_path: str | None = None) -> list[MonitoredEndpointInfo]:
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM monitored_endpoints ORDER BY name ASC"
+        ).fetchall()
+    return [
+        MonitoredEndpointInfo(
+            endpoint_id=str(r["endpoint_id"]),
+            name=str(r["name"]),
+            url=str(r["url"]),
+            service_name=str(r["service_name"]),
+            tenant_id=str(r["tenant_id"]) if r["tenant_id"] else None,
+            tenant_name=str(r["tenant_name"]) if r["tenant_name"] else None,
+            arr_usd=float(r["arr_usd"] or 0.0),
+            sla_ms=float(r["sla_ms"] or 800.0),
+            enabled=bool(r["enabled"]),
+            last_status_code=int(r["last_status_code"]) if r["last_status_code"] is not None else None,
+            last_latency_ms=float(r["last_latency_ms"]) if r["last_latency_ms"] is not None else None,
+            last_checked_at=str(r["last_checked_at"]) if r["last_checked_at"] else None,
+            last_error=str(r["last_error"]) if r["last_error"] else None,
+        )
+        for r in rows
+    ]
+
+
+def load_frames(
+    db_path: str | None = None,
+    real_only: bool = False,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, dict[str, dict[str, Any]]]:
+    real_filter = " WHERE data_source NOT IN ('SANDBOX_SIM', 'SANDBOX SIM')" if real_only else ""
     with get_connection(db_path) as conn:
         cloud_df = pd.read_sql_query(
-            "SELECT * FROM cloud_telemetry ORDER BY timestamp ASC", conn
+            f"SELECT * FROM cloud_telemetry{real_filter} ORDER BY timestamp ASC", conn
         )
         tenant_df = pd.read_sql_query(
-            "SELECT * FROM tenant_telemetry ORDER BY timestamp ASC", conn
+            f"SELECT * FROM tenant_telemetry{real_filter} ORDER BY timestamp ASC", conn
         )
         deploy_df = pd.read_sql_query(
-            "SELECT * FROM deployments ORDER BY timestamp DESC", conn
+            f"SELECT * FROM deployments{real_filter} ORDER BY timestamp DESC", conn
         )
         logs_df = pd.read_sql_query(
-            "SELECT * FROM sql_api_logs ORDER BY timestamp DESC", conn
+            f"SELECT * FROM sql_api_logs{real_filter} ORDER BY timestamp DESC", conn
         )
         action_rows = conn.execute("SELECT * FROM incident_actions").fetchall()
         actions = {
@@ -166,19 +224,39 @@ def _compute_cloud_baselines(cloud_df: pd.DataFrame) -> pd.DataFrame:
     df["_clean_cost"] = df["cost_usd"].where(df["is_injected"] == 0)
     grouped = df.groupby("service_name", group_keys=False)
 
+    df["svc_count"] = grouped["cost_usd"].transform("count")
     df["baseline_cost"] = grouped["_clean_cost"].transform(
         lambda s: s.shift(1).rolling(ROLLING_WINDOW_HOURS, min_periods=12).mean().ffill().bfill()
     )
     df["baseline_std"] = grouped["_clean_cost"].transform(
         lambda s: s.shift(1).rolling(ROLLING_WINDOW_HOURS, min_periods=12).std().ffill().bfill()
     )
+
+    # Cold-start expanding baseline for newly onboarded REAL_* services (< 12 hourly points)
+    cold_mean = grouped["_clean_cost"].transform(
+        lambda s: s.shift(1).expanding(min_periods=1).mean().ffill().bfill()
+    )
+    is_cold = df["svc_count"] < 12
+    df["baseline_cost"] = df["baseline_cost"].where(~is_cold, cold_mean)
+
+    # If a cold-start service arrived already spiking with zero clean baseline rows,
+    # estimate conservative prior nominal cost (~45% of spike cost) so burn exposure is non-zero.
+    cold_no_base = is_cold & df["baseline_cost"].isna() & ((df["is_injected"] == 1) | (df["cpu_pct"] >= 88.0))
+    df["baseline_cost"] = df["baseline_cost"].where(~cold_no_base, (df["cost_usd"] * 0.45).round(2))
+
     df["baseline_cost"] = df["baseline_cost"].fillna(df["cost_usd"])
     df["baseline_std"] = df["baseline_std"].fillna(2.0).clip(lower=1.5)
     df["excess_cost"] = (df["cost_usd"] - df["baseline_cost"]).clip(lower=0.0)
     df["z_score"] = (df["cost_usd"] - df["baseline_cost"]) / df["baseline_std"]
-    df["is_anomaly"] = (df["z_score"] >= CLOUD_Z_THRESHOLD) & (
-        df["excess_cost"] >= CLOUD_MIN_EXCESS_USD
+
+    rolling_anom = (df["z_score"] >= CLOUD_Z_THRESHOLD) & (df["excess_cost"] >= CLOUD_MIN_EXCESS_USD)
+    cold_anom = is_cold & (
+        ((df["excess_cost"] >= 20.0) & (df["cost_usd"] >= df["baseline_cost"] * 1.5))
+        | (df["cpu_pct"] >= 88.0)
+        | (df["is_injected"] == 1)
     )
+    df["is_anomaly"] = rolling_anom | cold_anom
+    df["z_score"] = df["z_score"].where(~(cold_anom & (df["z_score"] < 3.2)), 3.2)
     return df
 
 
@@ -191,9 +269,14 @@ def _compute_tenant_baselines(tenant_df: pd.DataFrame) -> pd.DataFrame:
     df["_clean_req"] = df["api_requests"].where(df["is_injected"] == 0)
     grouped = df.groupby("tenant_id", group_keys=False)
 
+    df["ten_count"] = grouped["error_rate_pct"].transform("count")
+    is_cold = df["ten_count"] < 12
+
     df["base_err"] = grouped["_clean_err"].transform(
         lambda s: s.shift(1).rolling(ROLLING_WINDOW_HOURS, min_periods=12).mean().ffill().bfill()
-    ).fillna(df["error_rate_pct"])
+    )
+    cold_err = grouped["_clean_err"].transform(lambda s: s.shift(1).expanding(min_periods=1).mean().ffill().bfill())
+    df["base_err"] = df["base_err"].where(~is_cold, cold_err).fillna(0.25)
     df["std_err"] = grouped["_clean_err"].transform(
         lambda s: s.shift(1).rolling(ROLLING_WINDOW_HOURS, min_periods=12).std().ffill().bfill()
     ).fillna(0.15).clip(lower=0.15)
@@ -201,7 +284,9 @@ def _compute_tenant_baselines(tenant_df: pd.DataFrame) -> pd.DataFrame:
 
     df["base_lat"] = grouped["_clean_lat"].transform(
         lambda s: s.shift(1).rolling(ROLLING_WINDOW_HOURS, min_periods=12).mean().ffill().bfill()
-    ).fillna(df["p95_latency_ms"])
+    )
+    cold_lat = grouped["_clean_lat"].transform(lambda s: s.shift(1).expanding(min_periods=1).mean().ffill().bfill())
+    df["base_lat"] = df["base_lat"].where(~is_cold, cold_lat).fillna(180.0)
     df["std_lat"] = grouped["_clean_lat"].transform(
         lambda s: s.shift(1).rolling(ROLLING_WINDOW_HOURS, min_periods=12).std().ffill().bfill()
     ).fillna(25.0).clip(lower=25.0)
@@ -209,7 +294,9 @@ def _compute_tenant_baselines(tenant_df: pd.DataFrame) -> pd.DataFrame:
 
     df["base_req"] = grouped["_clean_req"].transform(
         lambda s: s.shift(1).rolling(ROLLING_WINDOW_HOURS, min_periods=12).mean().ffill().bfill()
-    ).fillna(df["api_requests"])
+    )
+    cold_req = grouped["_clean_req"].transform(lambda s: s.shift(1).expanding(min_periods=1).mean().ffill().bfill())
+    df["base_req"] = df["base_req"].where(~is_cold, cold_req).fillna(df["api_requests"])
     df["std_req"] = grouped["_clean_req"].transform(
         lambda s: s.shift(1).rolling(ROLLING_WINDOW_HOURS, min_periods=12).std().ffill().bfill()
     )
@@ -217,15 +304,21 @@ def _compute_tenant_baselines(tenant_df: pd.DataFrame) -> pd.DataFrame:
     df["std_req"] = df["std_req"].fillna(min_req_std).clip(lower=min_req_std)
     df["z_req"] = (df["api_requests"] - df["base_req"]) / df["std_req"]
 
-    is_err_spike = (df["z_err"] >= TENANT_ERR_Z_THRESHOLD) & (df["error_rate_pct"] >= 2.0)
-    is_lat_spike = (df["z_lat"] >= TENANT_LAT_Z_THRESHOLD) & (df["p95_latency_ms"] >= 600.0)
-    is_usage_drop = (df["z_req"] <= TENANT_USAGE_Z_THRESHOLD) & (
+    rolling_err = (df["z_err"] >= TENANT_ERR_Z_THRESHOLD) & (df["error_rate_pct"] >= 2.0)
+    rolling_lat = (df["z_lat"] >= TENANT_LAT_Z_THRESHOLD) & (df["p95_latency_ms"] >= 600.0)
+    rolling_usage = (df["z_req"] <= TENANT_USAGE_Z_THRESHOLD) & (
         df["api_requests"] <= df["base_req"] * 0.55
     )
-    df["is_err_spike"] = is_err_spike
-    df["is_lat_spike"] = is_lat_spike
-    df["is_usage_drop"] = is_usage_drop
-    df["is_anomaly"] = is_err_spike | is_lat_spike | is_usage_drop
+
+    cold_err_spike = is_cold & ((df["error_rate_pct"] >= 4.0) | ((df["is_injected"] == 1) & (df["error_rate_pct"] >= 2.0)))
+    cold_lat_spike = is_cold & ((df["p95_latency_ms"] >= 900.0) | ((df["is_injected"] == 1) & (df["p95_latency_ms"] >= 600.0)))
+
+    df["is_err_spike"] = rolling_err | cold_err_spike
+    df["is_lat_spike"] = rolling_lat | cold_lat_spike
+    df["is_usage_drop"] = rolling_usage
+    df["z_err"] = df["z_err"].where(~(cold_err_spike & (df["z_err"] < 3.4)), 3.4)
+    df["z_lat"] = df["z_lat"].where(~(cold_lat_spike & (df["z_lat"] < 3.4)), 3.4)
+    df["is_anomaly"] = df["is_err_spike"] | df["is_lat_spike"] | df["is_usage_drop"]
 
     # Composite tenant health score 0-100
     err_penalty = (df["error_rate_pct"] * 7.5).clip(upper=55.0)
@@ -447,13 +540,16 @@ def _match_deployment(
 
 def detect_and_correlate(
     db_path: str | None = None,
+    real_only: bool = False,
 ) -> tuple[
     list[Incident],
     pd.DataFrame,
     pd.DataFrame,
     dict[str, dict[str, Any]],
 ]:
-    cloud_df, tenant_df, deploy_df, logs_df, actions = load_frames(db_path)
+    cloud_df, tenant_df, deploy_df, logs_df, actions = load_frames(
+        db_path, real_only=real_only
+    )
     cloud_baselined = _compute_cloud_baselines(cloud_df)
     tenant_baselined = _compute_tenant_baselines(tenant_df)
 
@@ -782,42 +878,79 @@ def build_dashboard_payload(
 ) -> DashboardResponse:
     t0 = time.perf_counter()
     data_mode = get_data_mode(db_path)
+    real_only = data_mode == "LIVE_REAL_SOURCES"
+    org_config = load_org_config(db_path)
+    if not real_only and org_config.org_name == "Your Organization":
+        org_config = org_config.model_copy(update={"org_name": "Acme Cloud (Demo)"})
+    monitored_endpoints = load_monitored_endpoints(db_path)
     connectors = load_connectors(db_path)
-    incidents, cloud_df, tenant_df, _ = detect_and_correlate(db_path)
+    incidents, cloud_df, tenant_df, _ = detect_and_correlate(
+        db_path, real_only=real_only
+    )
 
-    if data_mode == "LIVE_REAL_SOURCES":
+    if real_only:
         incidents = [inc for inc in incidents if inc.data_source != "SANDBOX_SIM"]
 
     if synthesizer_fn is not None:
         for inc in incidents:
             inc.remediation = synthesizer_fn(inc)
 
-    cloud_hourly = (
-        cloud_df.groupby("timestamp", as_index=False)
-        .agg(
-            total_cost=("cost_usd", "sum"),
-            baseline_cost=("baseline_cost", "sum"),
-            any_anom=("is_anomaly", "any"),
+    if not cloud_df.empty:
+        cloud_hourly = (
+            cloud_df.groupby("timestamp", as_index=False)
+            .agg(
+                total_cost=("cost_usd", "sum"),
+                baseline_cost=("baseline_cost", "sum"),
+                any_anom=("is_anomaly", "any"),
+            )
+            .sort_values("timestamp")
         )
-        .sort_values("timestamp")
-    )
-    anom_svcs_by_ts = (
-        cloud_df[cloud_df["is_anomaly"]]
-        .groupby("timestamp")["service_name"]
-        .apply(list)
-        .to_dict()
-    )
-    tenant_hourly = (
-        tenant_df.groupby("timestamp", as_index=False)
-        .agg(
-            avg_health=("health_score", "mean"),
-            avg_err=("error_rate_pct", "mean"),
-            avg_lat=("p95_latency_ms", "mean"),
-            ten_anom=("is_anomaly", "any"),
+        anom_svcs_by_ts = (
+            cloud_df[cloud_df["is_anomaly"]]
+            .groupby("timestamp")["service_name"]
+            .apply(list)
+            .to_dict()
         )
-        .sort_values("timestamp")
-    )
-    merged_ts = pd.merge(cloud_hourly, tenant_hourly, on="timestamp", how="inner")
+    else:
+        cloud_hourly = pd.DataFrame(
+            columns=["timestamp", "total_cost", "baseline_cost", "any_anom"]
+        )
+        anom_svcs_by_ts = {}
+
+    if not tenant_df.empty:
+        tenant_hourly = (
+            tenant_df.groupby("timestamp", as_index=False)
+            .agg(
+                avg_health=("health_score", "mean"),
+                avg_err=("error_rate_pct", "mean"),
+                avg_lat=("p95_latency_ms", "mean"),
+                ten_anom=("is_anomaly", "any"),
+            )
+            .sort_values("timestamp")
+        )
+    else:
+        tenant_hourly = pd.DataFrame(
+            columns=["timestamp", "avg_health", "avg_err", "avg_lat", "ten_anom"]
+        )
+
+    if cloud_hourly.empty and tenant_hourly.empty:
+        merged_ts = pd.DataFrame()
+    else:
+        merged_ts = (
+            pd.merge(cloud_hourly, tenant_hourly, on="timestamp", how="outer")
+            .sort_values("timestamp")
+            .fillna(
+                {
+                    "total_cost": 0.0,
+                    "baseline_cost": 0.0,
+                    "any_anom": False,
+                    "avg_health": 100.0,
+                    "avg_err": 0.0,
+                    "avg_lat": 0.0,
+                    "ten_anom": False,
+                }
+            )
+        )
 
     timeseries = [
         TelemetryPoint(
@@ -834,20 +967,10 @@ def build_dashboard_payload(
     ]
 
     # Current KPIs using last 3 hours run-rate vs baseline
-    tail_hours = sorted(cloud_df["timestamp"].unique())[-3:] if not cloud_df.empty else []
-    recent_cloud = cloud_df[cloud_df["timestamp"].isin(tail_hours)]
-    if data_mode == "LIVE_REAL_SOURCES":
-        recent_real = recent_cloud[recent_cloud["data_source"].isin(["REAL_GITHUB", "REAL_POSTGRES", "REAL_API_STREAM"])] if "data_source" in recent_cloud.columns else recent_cloud.iloc[0:0]
-        if not recent_real.empty:
-            # Blend real service readings over nominal baseline for uninstrumented services
-            base_by_svc = recent_cloud.groupby("service_name")["baseline_cost"].mean().to_dict()
-            real_by_svc = recent_real.groupby("service_name")["cost_usd"].mean().to_dict()
-            hourly_base_avg = float(sum(base_by_svc.values()))
-            hourly_actual_avg = float(sum(real_by_svc.get(s, b) for s, b in base_by_svc.items()))
-        else:
-            hourly_base_avg = float(recent_cloud.groupby("timestamp")["baseline_cost"].sum().mean()) if not recent_cloud.empty else 0.0
-            hourly_actual_avg = hourly_base_avg
-    elif not recent_cloud.empty:
+    tail_cloud_hours = sorted(cloud_df["timestamp"].unique())[-3:] if not cloud_df.empty else []
+    tail_tenant_hours = sorted(tenant_df["timestamp"].unique())[-3:] if not tenant_df.empty else []
+    recent_cloud = cloud_df[cloud_df["timestamp"].isin(tail_cloud_hours)] if tail_cloud_hours else cloud_df
+    if not recent_cloud.empty:
         hourly_actual_avg = float(recent_cloud.groupby("timestamp")["cost_usd"].sum().mean())
         hourly_base_avg = float(recent_cloud.groupby("timestamp")["baseline_cost"].sum().mean())
     else:
@@ -898,13 +1021,19 @@ def build_dashboard_payload(
 
     total_arr = float(tenant_df.groupby("tenant_id")["arr_usd"].first().sum()) if not tenant_df.empty else 1.0
     gross_margin_penalty = min(40.0, (max(0.0, burn_delta_pct) * 0.12) + (arr_at_risk_usd / max(1.0, total_arr)) * 28.0)
-    net_margin_health_pct = round(max(42.0, 84.0 - gross_margin_penalty), 1)
+    if real_only and active_count == 0 and burn_delta_pct <= 0.0 and arr_at_risk_usd == 0.0:
+        net_margin_health_pct = 100.0
+    elif real_only:
+        inc_penalty = min(35.0, active_count * 4.5 + critical_count * 4.0)
+        net_margin_health_pct = round(max(42.0, 100.0 - gross_margin_penalty - inc_penalty), 1)
+    else:
+        net_margin_health_pct = round(max(42.0, 84.0 - gross_margin_penalty), 1)
 
     # Latest tenant & service summaries derived from the same source of truth
-    latest_ts = tail_hours[-1] if tail_hours else ""
+    latest_tenant_ts = tail_tenant_hours[-1] if tail_tenant_hours else ""
     tenants: list[TenantSummary] = []
-    if latest_ts:
-        latest_ten = tenant_df[tenant_df["timestamp"] == latest_ts].sort_values("arr_usd", ascending=False)
+    if latest_tenant_ts:
+        latest_ten = tenant_df[tenant_df["timestamp"] == latest_tenant_ts].sort_values("arr_usd", ascending=False)
         for _, r in latest_ten.iterrows():
             tid = str(r["tenant_id"])
             status = active_tenant_status.get(tid, "healthy")
@@ -919,21 +1048,22 @@ def build_dashboard_payload(
                     tier=str(r["tier"]),
                     arr_usd=float(r["arr_usd"]),
                     health_score=round(hs, 1),
-                    current_error_rate_pct=float(r["error_rate_pct"]) if status != "healthy" else 0.16,
-                    current_p95_ms=float(r["p95_latency_ms"]) if status != "healthy" else 172.0,
+                    current_error_rate_pct=float(r["error_rate_pct"]) if status != "healthy" else min(float(r["error_rate_pct"]), 0.25),
+                    current_p95_ms=float(r["p95_latency_ms"]) if status != "healthy" else round(float(r["p95_latency_ms"]), 1),
                     seat_utilization_pct=seat_util if status != "healthy" else max(seat_util, 88.5),
                     status=status,
                 )
             )
 
+    latest_cloud_ts = tail_cloud_hours[-1] if tail_cloud_hours else ""
     services: list[ServiceSummary] = []
-    if latest_ts:
-        latest_svc = cloud_df[cloud_df["timestamp"] == latest_ts].sort_values("cost_usd", ascending=False)
+    if latest_cloud_ts:
+        latest_svc = cloud_df[cloud_df["timestamp"] == latest_cloud_ts].sort_values("cost_usd", ascending=False)
         for _, r in latest_svc.iterrows():
             sname = str(r["service_name"])
             base = float(r["baseline_cost"])
             svc_status = active_service_status.get(sname, "nominal")
-            curr = float(r["cost_usd"]) if svc_status != "nominal" else round(base * 1.01, 2)
+            curr = float(r["cost_usd"])
             delta_pct = round(((curr - base) / max(1.0, base)) * 100.0, 1)
             services.append(
                 ServiceSummary(
@@ -942,7 +1072,7 @@ def build_dashboard_payload(
                     current_hourly_cost_usd=round(curr, 2),
                     baseline_hourly_cost_usd=round(base, 2),
                     delta_pct=delta_pct,
-                    cpu_pct=float(r["cpu_pct"]) if svc_status != "nominal" else min(58.0, float(r["cpu_pct"])),
+                    cpu_pct=float(r["cpu_pct"]),
                     status=svc_status,
                 )
             )
@@ -981,6 +1111,7 @@ def build_dashboard_payload(
 
     return DashboardResponse(
         data_mode=data_mode,
+        org_config=org_config,
         kpis=KpiSummary(
             daily_cloud_burn_usd=daily_cloud_burn,
             baseline_daily_burn_usd=baseline_daily_burn,
@@ -999,6 +1130,7 @@ def build_dashboard_payload(
         deployments=deployments,
         recent_stream_events=stream_events,
         connectors=connectors,
+        monitored_endpoints=monitored_endpoints,
         stream_status=status_obj,
         generated_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     )

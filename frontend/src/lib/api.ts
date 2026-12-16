@@ -210,8 +210,81 @@ export interface ConnectorInfo {
   details: string;
 }
 
+export interface OrgConfig {
+  org_name: string;
+  environment: string;
+  ingest_api_key_configured: boolean;
+  masked_ingest_api_key: string | null;
+  enforce_ingest_key: boolean;
+  admin_auth_required: boolean;
+  storage_backend: string;
+  is_ephemeral_storage: boolean;
+}
+
+export interface OrgConfigReveal extends OrgConfig {
+  plaintext_api_key: string | null;
+  admin_session_token: string | null;
+}
+
+export interface OrgConfigUpdateRequest {
+  org_name?: string;
+  environment?: string;
+  generate_api_key?: boolean;
+  clear_api_key?: boolean;
+  ingest_api_key?: string;
+  enforce_ingest_key?: boolean;
+  admin_passcode?: string;
+  disable_admin_auth?: boolean;
+}
+
+export interface AuthStatusResponse {
+  auth_required: boolean;
+  authenticated: boolean;
+}
+
+export interface AuthLoginResponse {
+  authenticated: boolean;
+  token: string;
+  expires_at: number;
+}
+
+export interface MonitoredEndpoint {
+  endpoint_id: string;
+  name: string;
+  url: string;
+  service_name: string;
+  tenant_id: string | null;
+  tenant_name: string | null;
+  arr_usd: number;
+  sla_ms: number;
+  enabled: boolean;
+  last_status_code: number | null;
+  last_latency_ms: number | null;
+  last_checked_at: string | null;
+  last_error: string | null;
+}
+
+export interface MonitoredEndpointCreate {
+  name: string;
+  url: string;
+  service_name: string;
+  tenant_id?: string | null;
+  tenant_name?: string | null;
+  arr_usd?: number;
+  sla_ms?: number;
+}
+
+export interface EndpointProbeBatchResponse {
+  status: string;
+  probed_count: number;
+  unhealthy_count: number;
+  endpoints: MonitoredEndpoint[];
+  dashboard: DashboardResponse;
+}
+
 export interface DashboardResponse {
   data_mode: DataMode;
+  org_config?: OrgConfig;
   kpis: KpiSummary;
   timeseries: TelemetryPoint[];
   incidents: Incident[];
@@ -220,6 +293,7 @@ export interface DashboardResponse {
   deployments: DeploymentMarker[];
   recent_stream_events: StreamEvent[];
   connectors: ConnectorInfo[];
+  monitored_endpoints?: MonitoredEndpoint[];
   stream_status: StreamStatus;
   generated_at: string;
 }
@@ -412,11 +486,46 @@ export function getPublicOrigin(): string {
   return "http://localhost:3000";
 }
 
+const INGEST_KEY_STORAGE = "margin_radar_ingest_key";
+const ADMIN_TOKEN_STORAGE = "margin_radar_admin_token";
+
+export function getStoredIngestKey(): string {
+  if (typeof window === "undefined") return "";
+  return window.localStorage.getItem(INGEST_KEY_STORAGE) || "";
+}
+
+export function setStoredIngestKey(key: string): void {
+  if (typeof window === "undefined") return;
+  if (key) {
+    window.localStorage.setItem(INGEST_KEY_STORAGE, key);
+  } else {
+    window.localStorage.removeItem(INGEST_KEY_STORAGE);
+  }
+}
+
+export function getStoredAdminToken(): string {
+  if (typeof window === "undefined") return "";
+  return window.sessionStorage.getItem(ADMIN_TOKEN_STORAGE) || "";
+}
+
+export function setStoredAdminToken(token: string): void {
+  if (typeof window === "undefined") return;
+  if (token) {
+    window.sessionStorage.setItem(ADMIN_TOKEN_STORAGE, token);
+  } else {
+    window.sessionStorage.removeItem(ADMIN_TOKEN_STORAGE);
+  }
+}
+
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const storedKey = path.startsWith("/api/v1/ingest") ? getStoredIngestKey() : "";
+  const adminToken = getStoredAdminToken();
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers: {
       "Content-Type": "application/json",
+      ...(storedKey ? { "X-API-Key": storedKey } : {}),
+      ...(adminToken ? { "X-Admin-Token": adminToken } : {}),
       ...(init?.headers ?? {}),
     },
     cache: "no-store",
@@ -426,6 +535,17 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     throw new Error(`API ${res.status}: ${detail || res.statusText}`);
   }
   return (await res.json()) as T;
+}
+
+export function fetchAuthStatus(): Promise<AuthStatusResponse> {
+  return requestJson<AuthStatusResponse>("/api/auth/status");
+}
+
+export function loginAdmin(passcode: string): Promise<AuthLoginResponse> {
+  return requestJson<AuthLoginResponse>("/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ passcode }),
+  });
 }
 
 export function fetchOverview(): Promise<DashboardResponse> {
@@ -577,6 +697,54 @@ export function fetchPostgresStatus(): Promise<PostgresStatusResponse> {
 
 export function triggerLiveProbe(): Promise<LiveProbeResponse> {
   return requestJson<LiveProbeResponse>("/api/connectors/live-probe", {
+    method: "POST",
+  });
+}
+
+export function fetchOrgConfig(): Promise<OrgConfig> {
+  return requestJson<OrgConfig>("/api/org");
+}
+
+export function updateOrgConfig(payload: OrgConfigUpdateRequest): Promise<OrgConfigReveal> {
+  return requestJson<OrgConfigReveal>("/api/org", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function resetOrgWorkspace(): Promise<DashboardResponse> {
+  return requestJson<DashboardResponse>("/api/org/reset-workspace", {
+    method: "POST",
+  });
+}
+
+export function fetchMonitoredEndpoints(): Promise<MonitoredEndpoint[]> {
+  return requestJson<MonitoredEndpoint[]>("/api/connectors/endpoints");
+}
+
+export function addMonitoredEndpoint(
+  payload: MonitoredEndpointCreate
+): Promise<EndpointProbeBatchResponse> {
+  return requestJson<EndpointProbeBatchResponse>("/api/connectors/endpoints", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function probeAllEndpoints(): Promise<EndpointProbeBatchResponse> {
+  return requestJson<EndpointProbeBatchResponse>("/api/connectors/endpoints/probe-all", {
+    method: "POST",
+  });
+}
+
+export function deleteMonitoredEndpoint(endpointId: string): Promise<{ status: string }> {
+  return requestJson<{ status: string }>(`/api/connectors/endpoints/${endpointId}`, {
+    method: "DELETE",
+  });
+}
+
+export function pollAllConnectors(): Promise<EndpointProbeBatchResponse> {
+  return requestJson<EndpointProbeBatchResponse>("/api/connectors/poll-now", {
     method: "POST",
   });
 }

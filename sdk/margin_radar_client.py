@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import os
 import queue
 import threading
 import time
@@ -26,12 +27,14 @@ class MarginRadarClient:
         flush_interval_sec: float = 2.0,
         max_batch_size: int = 25,
         source_label: Optional[str] = None,
+        api_key: Optional[str] = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.service = service
         self.flush_interval_sec = flush_interval_sec
         self.max_batch_size = max_batch_size
         self.source_label = source_label
+        self.api_key = (api_key or os.environ.get("MARGIN_RADAR_API_KEY", "")).strip() or None
         self._api_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self._infra_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self._stop_event = threading.Event()
@@ -117,10 +120,13 @@ class MarginRadarClient:
         if self.source_label:
             payload["source_label"] = self.source_label
 
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["X-API-Key"] = self.api_key
         req = urllib.request.Request(
             f"{self.base_url}/api/v1/ingest/batch",
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers=headers,
             method="POST",
         )
         try:

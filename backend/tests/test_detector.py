@@ -539,3 +539,167 @@ def test_vercel_runtime_tmp_db_path_and_entrypoint(monkeypatch) -> None:
     monkeypatch.setenv("VERCEL", "1")
     assert is_vercel_runtime() is True
     assert get_db_path().replace("\\", "/").endswith("/tmp/margin_radar.db")
+
+
+def test_multi_org_onboarding_isolation_cold_start_and_api_key_auth(temp_db: str) -> None:
+    from fastapi import HTTPException
+    from starlette.requests import Request
+    from app.connectors.endpoint_monitor import register_endpoint, validate_endpoint_url
+    from app.database import get_connection
+    from app.main import (
+        ingest_batch_telemetry,
+        reset_org_workspace_sync,
+        update_org_config_endpoint,
+    )
+    from app.schemas import ApiRequestLogItem, BatchIngestRequest, InfraMetricItem, OrgConfigUpdateRequest
+    from app.security import verify_ingest_api_key
+
+    # 1. LIVE_REAL_SOURCES must expose zero synthetic Acme/Stark baseline services or tenants
+    ov = get_overview()
+    assert ov.data_mode == "LIVE_REAL_SOURCES"
+    assert ov.services == []
+    assert ov.tenants == []
+    assert ov.kpis.daily_cloud_burn_usd == 0.0
+    assert ov.kpis.net_margin_health_pct == 100.0
+    assert ov.org_config.org_name == "Your Organization"
+
+    # 2. Configure custom org profile + API key enforcement (stored hashed in SQLite)
+    org_data = update_org_config_endpoint(
+        OrgConfigUpdateRequest(
+            org_name="Kshani Systems",
+            environment="prod-ap-south-1",
+            generate_api_key=True,
+        )
+    )
+    assert org_data.org_name == "Kshani Systems"
+    assert org_data.environment == "prod-ap-south-1"
+    assert org_data.enforce_ingest_key is True
+    api_key = org_data.plaintext_api_key
+    assert api_key and api_key.startswith("mr_live_")
+
+    with get_connection(temp_db) as conn:
+        hash_row = conn.execute(
+            "SELECT value FROM app_settings WHERE key = 'ingest_api_key_hash'"
+        ).fetchone()
+        raw_row = conn.execute(
+            "SELECT value FROM app_settings WHERE key = 'ingest_api_key'"
+        ).fetchone()
+        assert hash_row is not None and len(str(hash_row["value"])) == 64
+        assert str(hash_row["value"]) != api_key
+        assert raw_row is None
+
+    # 3. Unauthenticated batch ingest request must raise 401 once API key is enforced
+    unauth_req = Request({"type": "http", "headers": []})
+    with pytest.raises(HTTPException) as exc_info:
+        verify_ingest_api_key(unauth_req)
+    assert exc_info.value.status_code == 401
+
+    auth_req = Request({"type": "http", "headers": [(b"x-api-key", api_key.encode("utf-8"))]})
+    verify_ingest_api_key(auth_req)
+
+    # 4. Batch ingest immediately triggers cold-start incident detection for custom org/service/tenant
+    auth_body = ingest_batch_telemetry(
+        BatchIngestRequest(
+            api_logs=[
+                ApiRequestLogItem(
+                    tenant_id="cust_kshani_ent",
+                    tenant_name="Kshani Enterprise",
+                    arr_usd=300000.0,
+                    endpoint="/api/v1/checkout",
+                    status_code=504,
+                    latency_ms=2400.0,
+                    sql_query="SELECT * FROM orders WHERE tenant_id = 'cust_kshani_ent' AND meta::text ILIKE '%sku%'",
+                    rows_scanned=2500000,
+                    service="kshani-checkout-api",
+                )
+            ],
+            infra_metrics=[
+                InfraMetricItem(
+                    service="kshani-checkout-api",
+                    hourly_cost_usd=140.0,
+                    cpu_pct=93.0,
+                    memory_pct=78.0,
+                )
+            ],
+        )
+    )
+    assert len(auth_body.triggered_incidents) >= 1
+    dash = auth_body.dashboard
+    assert dash.org_config.org_name == "Kshani Systems"
+    assert any(s.service_name == "kshani-checkout-api" for s in dash.services)
+    assert any(t.tenant_name == "Kshani Enterprise" for t in dash.tenants)
+    assert dash.kpis.daily_cloud_burn_usd > 0
+    assert dash.kpis.arr_at_risk_usd > 0
+
+    # 5. Endpoint URL validation blocks metadata SSRF and accepts real HTTPS URLs
+    assert validate_endpoint_url("example.com/health") == "https://example.com/health"
+    with pytest.raises(ValueError):
+        validate_endpoint_url("http://169.254.169.254/latest/meta-data")
+    ep = register_endpoint("Kshani Health", "https://example.com/health", "kshani-web", tenant_name="Kshani Web", db_path=temp_db)
+    assert ep.service_name == "kshani-web"
+
+    # 6. Workspace reset wipes org telemetry back to a clean LIVE_REAL slate
+    rst_dash = reset_org_workspace_sync()
+    assert rst_dash.services == []
+    assert rst_dash.tenants == []
+    assert rst_dash.incidents == []
+
+
+def test_admin_passcode_auth_ssrf_and_rate_limiter(temp_db: str) -> None:
+    from fastapi import HTTPException
+    from starlette.requests import Request
+    from app.connectors.endpoint_monitor import validate_endpoint_url
+    from app.main import auth_login_endpoint, auth_status_endpoint, update_org_config_endpoint
+    from app.schemas import AuthLoginRequest, OrgConfigUpdateRequest
+    from app.security import SlidingWindowLimiter, verify_admin_request
+
+    # 1. Enable admin passcode lock (reject <8 chars)
+    with pytest.raises(HTTPException) as short_exc:
+        update_org_config_endpoint(OrgConfigUpdateRequest(admin_passcode="short"))
+    assert short_exc.value.status_code == 400
+
+    cfg = update_org_config_endpoint(OrgConfigUpdateRequest(admin_passcode="KshaniProd#2026"))
+    assert cfg.admin_auth_required is True
+    assert cfg.admin_session_token and cfg.admin_session_token.startswith("mrs1.")
+
+    # 2. Unauthenticated dashboard requests must fail with 401
+    anon_req = Request({"type": "http", "headers": [], "client": ("127.0.0.1", 12345)})
+    status_anon = auth_status_endpoint(anon_req)
+    assert status_anon.auth_required is True
+    assert status_anon.authenticated is False
+    with pytest.raises(HTTPException) as auth_exc:
+        verify_admin_request(anon_req)
+    assert auth_exc.value.status_code == 401
+
+    # 3. Bad passcode fails; valid passcode issues verifiable session token
+    with pytest.raises(HTTPException) as bad_login:
+        auth_login_endpoint(anon_req, AuthLoginRequest(passcode="wrongpasscode"))
+    assert bad_login.value.status_code == 401
+
+    login_res = auth_login_endpoint(anon_req, AuthLoginRequest(passcode="KshaniProd#2026"))
+    assert login_res.authenticated is True
+    authed_req = Request(
+        {"type": "http", "headers": [(b"x-admin-token", login_res.token.encode("utf-8"))]}
+    )
+    verify_admin_request(authed_req)
+    assert auth_status_endpoint(authed_req).authenticated is True
+
+    # 4. SSRF blocks private RFC-1918, loopback, link-local, and .internal hosts
+    for unsafe_url in (
+        "http://127.0.0.1:8000/api/health",
+        "http://10.0.0.5/metrics",
+        "http://192.168.1.10/status",
+        "http://169.254.169.254/latest/meta-data",
+        "http://localhost:3000",
+        "http://payments.internal/health",
+    ):
+        with pytest.raises(ValueError):
+            validate_endpoint_url(unsafe_url)
+
+    # 5. Sliding-window rate limiter enforces 429
+    limiter = SlidingWindowLimiter(max_requests=2, window_seconds=60)
+    limiter.check("ip1")
+    limiter.check("ip1")
+    with pytest.raises(HTTPException) as rl_exc:
+        limiter.check("ip1")
+    assert rl_exc.value.status_code == 429

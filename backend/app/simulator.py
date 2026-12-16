@@ -925,52 +925,86 @@ def ingest_external_telemetry(
     init_db(db_path)
     with get_connection(db_path) as conn:
         row = conn.execute("SELECT MAX(timestamp) AS max_ts FROM cloud_telemetry").fetchone()
-        if not row or not row["max_ts"]:
-            seed_telemetry(db_path=db_path)
-            row = conn.execute("SELECT MAX(timestamp) AS max_ts FROM cloud_telemetry").fetchone()
+        if row and row["max_ts"]:
+            latest_ts_str = str(row["max_ts"])
+            latest_ts = datetime.fromisoformat(latest_ts_str.replace("Z", "+00:00"))
+        else:
+            latest_ts = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+            latest_ts_str = _iso(latest_ts)
 
-        latest_ts_str = str(row["max_ts"])
-        latest_ts = datetime.fromisoformat(latest_ts_str.replace("Z", "+00:00"))
         wall_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         short_id = uuid.uuid4().hex[:8]
         event_id = f"evt_wh_{short_id}"
 
-        svc_def = next((s for s in SERVICES if s["service_name"] == payload.service), SERVICES[0])
-        target_service = (
-            payload.service
-            if any(s["service_name"] == payload.service for s in SERVICES)
-            else svc_def["service_name"]
-        )
-        target_tenant = (
-            next((t for t in TENANTS if t["tenant_id"] == payload.tenant_id), TENANTS[0])
-            if payload.tenant_id
-            else None
-        )
+        target_service = (payload.service or "web-api").strip()
+        svc_def = next((s for s in SERVICES if s["service_name"] == target_service), None)
+        base_cost = svc_def["base_cost"] if svc_def else 35.0
+        base_cpu = svc_def["base_cpu"] if svc_def else 38.0
+        base_queries = svc_def["base_queries"] if svc_def else 45000
+        res_id = svc_def["resource_id"] if svc_def else f"{target_service}-prod"
+
+        target_tenant = None
+        if payload.tenant_id:
+            known_ten = next((t for t in TENANTS if t["tenant_id"] == payload.tenant_id), None)
+            if known_ten:
+                target_tenant = dict(known_ten)
+                if payload.tenant_name:
+                    target_tenant["tenant_name"] = payload.tenant_name
+                if payload.arr_usd is not None:
+                    target_tenant["arr_usd"] = float(payload.arr_usd)
+            else:
+                target_tenant = {
+                    "tenant_id": payload.tenant_id.strip(),
+                    "tenant_name": (payload.tenant_name or payload.tenant_id).strip(),
+                    "tier": "Enterprise",
+                    "arr_usd": float(payload.arr_usd if payload.arr_usd is not None else 180000.0),
+                    "base_requests": 18000,
+                    "base_error": 0.2,
+                    "base_p95": 175.0,
+                    "licensed_seats": 150,
+                    "base_active_seats": 135,
+                }
 
         target_cost = float(
-            payload.hourly_cost_usd if payload.hourly_cost_usd is not None else svc_def["base_cost"]
+            payload.hourly_cost_usd if payload.hourly_cost_usd is not None else base_cost
         )
-        is_high_cost = target_cost > svc_def["base_cost"] * 1.8
-        cpu = 94.5 if is_high_cost else svc_def["base_cpu"]
-        queries = int(svc_def["base_queries"] * (2.6 if is_high_cost else 1.0))
+        is_high_cost = target_cost > base_cost * 1.8
+        cpu = 94.5 if is_high_cost else base_cpu
+        queries = int(base_queries * (2.6 if is_high_cost else 1.0))
         lat = float(payload.latency_ms)
         cloud_inj = 1 if (is_high_cost or payload.status_code >= 500 or payload.latency_ms >= 800) else 0
         src_badge = "REAL_POSTGRES" if payload.sql_query else "REAL_API_STREAM"
 
-        # Update last 2 hours for deterministic multi-hour signal persistence
+        # Upsert last 2 hours for deterministic signal persistence without requiring pre-seeded data
         window_ts = [
             _iso(latest_ts - timedelta(hours=1)),
             latest_ts_str,
         ]
         for ts_str in window_ts:
-            conn.execute(
-                """
-                UPDATE cloud_telemetry
-                SET cost_usd = ?, cpu_pct = ?, query_count = ?, avg_latency_ms = ?, is_injected = ?, data_source = ?
-                WHERE timestamp = ? AND service_name = ?
-                """,
-                (round(target_cost, 2), round(cpu, 1), queries, round(lat, 1), cloud_inj, src_badge, ts_str, target_service),
-            )
+            existing_cloud = conn.execute(
+                "SELECT id FROM cloud_telemetry WHERE timestamp = ? AND service_name = ?",
+                (ts_str, target_service),
+            ).fetchone()
+            if existing_cloud:
+                conn.execute(
+                    """
+                    UPDATE cloud_telemetry
+                    SET cost_usd = ?, cpu_pct = ?, query_count = ?, avg_latency_ms = ?, is_injected = ?, data_source = ?
+                    WHERE id = ?
+                    """,
+                    (round(target_cost, 2), round(cpu, 1), queries, round(lat, 1), cloud_inj, src_badge, existing_cloud["id"]),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO cloud_telemetry (
+                        timestamp, service_name, resource_id, cost_usd, cpu_pct,
+                        query_count, avg_latency_ms, is_injected, data_source
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (ts_str, target_service, res_id, round(target_cost, 2), round(cpu, 1), queries, round(lat, 1), cloud_inj, src_badge),
+                )
+
             if target_tenant:
                 err_pct = (
                     9.2
@@ -981,14 +1015,53 @@ def ingest_external_telemetry(
                 req = int(target_tenant["base_requests"] * (0.45 if payload.status_code >= 400 else 1.0))
                 seats = int(target_tenant["base_active_seats"] * (0.52 if payload.status_code >= 400 else 1.0))
                 ten_inj = 1 if (payload.status_code >= 400 or payload.latency_ms >= 800) else 0
-                conn.execute(
-                    """
-                    UPDATE tenant_telemetry
-                    SET error_rate_pct = ?, p95_latency_ms = ?, api_requests = ?, active_seats = ?, is_injected = ?, data_source = ?
-                    WHERE timestamp = ? AND tenant_id = ?
-                    """,
-                    (round(err_pct, 2), round(p95, 1), req, seats, ten_inj, src_badge, ts_str, target_tenant["tenant_id"]),
-                )
+                existing_ten = conn.execute(
+                    "SELECT id FROM tenant_telemetry WHERE timestamp = ? AND tenant_id = ?",
+                    (ts_str, target_tenant["tenant_id"]),
+                ).fetchone()
+                if existing_ten:
+                    conn.execute(
+                        """
+                        UPDATE tenant_telemetry
+                        SET tenant_name = ?, arr_usd = ?, error_rate_pct = ?, p95_latency_ms = ?,
+                            api_requests = ?, active_seats = ?, is_injected = ?, data_source = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            target_tenant["tenant_name"],
+                            target_tenant["arr_usd"],
+                            round(err_pct, 2),
+                            round(p95, 1),
+                            req,
+                            seats,
+                            ten_inj,
+                            src_badge,
+                            existing_ten["id"],
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO tenant_telemetry (
+                            timestamp, tenant_id, tenant_name, arr_usd, tier, api_requests,
+                            error_rate_pct, p95_latency_ms, active_seats, licensed_seats, is_injected, data_source
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            ts_str,
+                            target_tenant["tenant_id"],
+                            target_tenant["tenant_name"],
+                            target_tenant["arr_usd"],
+                            target_tenant["tier"],
+                            req,
+                            round(err_pct, 2),
+                            round(p95, 1),
+                            seats,
+                            target_tenant["licensed_seats"],
+                            ten_inj,
+                            src_badge,
+                        ),
+                    )
 
         if payload.commit_sha or payload.code_diff:
             sha = (payload.commit_sha or f"wh{short_id[:5]}").strip()
@@ -1101,9 +1174,15 @@ def ingest_csv_telemetry(
         lat_raw = row.get("latency_ms") or row.get("p95_latency_ms") or "180"
         status_raw = row.get("status_code") or "200"
         ten_id = (row.get("tenant_id") or "").strip() or None
+        ten_name = (row.get("tenant_name") or "").strip() or None
+        arr_raw = row.get("arr_usd") or ""
         sql_q = (row.get("sql_query") or row.get("query") or "").strip() or None
         sha = (row.get("commit_sha") or "").strip() or None
 
+        try:
+            arr_val = float(arr_raw) if arr_raw else None
+        except ValueError:
+            arr_val = None
         try:
             cost_val = float(cost_raw) if float(cost_raw) > 0 else None
         except ValueError:
@@ -1128,6 +1207,8 @@ def ingest_csv_telemetry(
                 latency_ms=lat_val,
                 status_code=status_val,
                 tenant_id=ten_id,
+                tenant_name=ten_name,
+                arr_usd=arr_val,
                 commit_sha=sha,
                 code_diff=f"# Imported from CSV {filename}",
             ),

@@ -14,8 +14,12 @@ import {
   Incident,
   IncidentStatus,
   ScenarioType,
+  fetchAuthStatus,
   fetchOverview,
+  loginAdmin,
+  pollAllConnectors,
   resetEnvironment,
+  setStoredAdminToken,
   simulateScenario,
   switchDataMode,
   toggleLiveStream,
@@ -36,6 +40,8 @@ interface TelemetryContextValue {
   applyDashboard: (next: DashboardResponse) => void;
   runLiveProbe: () => Promise<void>;
   isProbing: boolean;
+  pollNow: () => Promise<void>;
+  isPolling: boolean;
   injectPreset: (
     scenario: ScenarioType,
     targetTenantId?: string | null,
@@ -50,6 +56,11 @@ interface TelemetryContextValue {
   setSelectedIncidentId: (id: string | null) => void;
   commandPaletteOpen: boolean;
   setCommandPaletteOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  authRequired: boolean;
+  authenticated: boolean;
+  authError: string | null;
+  unlockWorkspace: (passcode: string) => Promise<void>;
+  lockSignOut: () => void;
 }
 
 const TelemetryContext = createContext<TelemetryContextValue | null>(null);
@@ -63,8 +74,12 @@ export function TelemetryProvider({ children }: { children: React.ReactNode }) {
   const [isInjecting, setIsInjecting] = useState(false);
   const [isResetting, setIsResetting] = useState(false);
   const [isProbing, setIsProbing] = useState(false);
+  const [isPolling, setIsPolling] = useState(false);
   const [selectedIncidentId, setSelectedIncidentId] = useState<string | null>(null);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [authenticated, setAuthenticated] = useState(true);
+  const [authError, setAuthError] = useState<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -78,25 +93,68 @@ export function TelemetryProvider({ children }: { children: React.ReactNode }) {
   const refresh = useCallback(async () => {
     try {
       setError(null);
+      const auth = await fetchAuthStatus();
+      setAuthRequired(auth.auth_required);
+      setAuthenticated(auth.authenticated);
+      if (auth.auth_required && !auth.authenticated) {
+        setLoading(false);
+        return;
+      }
       const overview = await fetchOverview();
       setData(overview);
     } catch (err) {
-      setError(
+      const msg =
         err instanceof Error
           ? err.message
-          : "Unable to connect to MarginRadar backend API"
-      );
+          : "Unable to connect to MarginRadar backend API";
+      if (msg.startsWith("API 401:")) {
+        setAuthRequired(true);
+        setAuthenticated(false);
+        setStoredAdminToken("");
+      } else {
+        setError(msg);
+      }
     } finally {
       setLoading(false);
     }
+  }, []);
+
+  const unlockWorkspace = useCallback(
+    async (passcode: string) => {
+      setAuthError(null);
+      try {
+        const res = await loginAdmin(passcode);
+        setStoredAdminToken(res.token);
+        setAuthenticated(true);
+        setAuthRequired(true);
+        setLoading(true);
+        await refresh();
+        showToast("Workspace unlocked");
+      } catch (err) {
+        setAuthError(
+          err instanceof Error && err.message.includes("401")
+            ? "Invalid admin passcode"
+            : err instanceof Error
+            ? err.message
+            : "Authentication failed"
+        );
+      }
+    },
+    [refresh, showToast]
+  );
+
+  const lockSignOut = useCallback(() => {
+    setStoredAdminToken("");
+    setAuthenticated(false);
+    setData(null);
   }, []);
 
   useEffect(() => {
     refresh();
   }, [refresh]);
 
-  // Continuous 3s polling when backend stream engine is active
-  const streamActive = data?.stream_status?.active ?? false;
+  // Continuous 3s polling when backend stream engine is active and workspace is unlocked
+  const streamActive = (data?.stream_status?.active ?? false) && authenticated;
   useEffect(() => {
     if (!streamActive) return;
     const timer = setInterval(() => {
@@ -219,6 +277,29 @@ export function TelemetryProvider({ children }: { children: React.ReactNode }) {
     }
   }, [showToast]);
 
+  const pollNow = useCallback(async () => {
+    setIsPolling(true);
+    try {
+      const res = await pollAllConnectors();
+      setData(res.dashboard);
+      showToast(`Polled ${res.probed_count} endpoint(s) & connected sources (${res.unhealthy_count} SLA alert)`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Live connector poll failed");
+    } finally {
+      setIsPolling(false);
+    }
+  }, [showToast]);
+
+  // Periodically poll real endpoints/repos every 30s when endpoints exist & stream is active
+  const hasEndpoints = (data?.monitored_endpoints?.length ?? 0) > 0;
+  useEffect(() => {
+    if (!streamActive || !hasEndpoints || data?.data_mode !== "LIVE_REAL_SOURCES") return;
+    const timer = setInterval(() => {
+      pollAllConnectors().then((res) => setData(res.dashboard)).catch(() => {});
+    }, 30000);
+    return () => clearInterval(timer);
+  }, [streamActive, hasEndpoints, data?.data_mode]);
+
   return (
     <TelemetryContext.Provider
       value={{
@@ -234,6 +315,8 @@ export function TelemetryProvider({ children }: { children: React.ReactNode }) {
         applyDashboard,
         runLiveProbe,
         isProbing,
+        pollNow,
+        isPolling,
         injectPreset,
         resetDemo,
         updateIncident,
@@ -244,6 +327,11 @@ export function TelemetryProvider({ children }: { children: React.ReactNode }) {
         setSelectedIncidentId,
         commandPaletteOpen,
         setCommandPaletteOpen,
+        authRequired,
+        authenticated,
+        authError,
+        unlockWorkspace,
+        lockSignOut,
       }}
     >
       {children}

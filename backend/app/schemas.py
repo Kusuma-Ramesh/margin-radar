@@ -209,8 +209,85 @@ class ConnectorInfo(BaseModel):
     details: str = ""
 
 
+class OrgConfigResponse(BaseModel):
+    org_name: str = "Your Organization"
+    environment: str = "production"
+    ingest_api_key_configured: bool = False
+    masked_ingest_api_key: Optional[str] = None
+    enforce_ingest_key: bool = False
+    admin_auth_required: bool = False
+    storage_backend: str = "sqlite_local"
+    is_ephemeral_storage: bool = False
+
+
+class OrgConfigUpdateRequest(BaseModel):
+    org_name: Optional[str] = None
+    environment: Optional[str] = None
+    generate_api_key: bool = False
+    clear_api_key: bool = False
+    ingest_api_key: Optional[str] = None
+    enforce_ingest_key: Optional[bool] = None
+    admin_passcode: Optional[str] = None
+    disable_admin_auth: bool = False
+
+
+class OrgConfigRevealResponse(OrgConfigResponse):
+    plaintext_api_key: Optional[str] = None
+    admin_session_token: Optional[str] = None
+
+
+class AuthStatusResponse(BaseModel):
+    auth_required: bool
+    authenticated: bool
+
+
+class AuthLoginRequest(BaseModel):
+    passcode: str
+
+
+class AuthLoginResponse(BaseModel):
+    authenticated: bool
+    token: str
+    expires_at: int
+
+
+class MonitoredEndpointCreate(BaseModel):
+    name: str
+    url: str
+    service_name: str = "web-api"
+    tenant_id: Optional[str] = None
+    tenant_name: Optional[str] = None
+    arr_usd: float = Field(default=120000.0, ge=0.0)
+    sla_ms: float = Field(default=800.0, ge=50.0, le=30000.0)
+
+
+class MonitoredEndpointInfo(BaseModel):
+    endpoint_id: str
+    name: str
+    url: str
+    service_name: str
+    tenant_id: Optional[str] = None
+    tenant_name: Optional[str] = None
+    arr_usd: float = 120000.0
+    sla_ms: float = 800.0
+    enabled: bool = True
+    last_status_code: Optional[int] = None
+    last_latency_ms: Optional[float] = None
+    last_checked_at: Optional[str] = None
+    last_error: Optional[str] = None
+
+
+class EndpointProbeBatchResponse(BaseModel):
+    status: str
+    probed_count: int
+    unhealthy_count: int
+    endpoints: list[MonitoredEndpointInfo]
+    dashboard: "DashboardResponse"
+
+
 class DashboardResponse(BaseModel):
     data_mode: DataMode = "DEMO_SANDBOX"
+    org_config: OrgConfigResponse = Field(default_factory=OrgConfigResponse)
     kpis: KpiSummary
     timeseries: list[TelemetryPoint]
     incidents: list[Incident]
@@ -219,6 +296,7 @@ class DashboardResponse(BaseModel):
     deployments: list[DeploymentMarker] = Field(default_factory=list)
     recent_stream_events: list[StreamEvent] = Field(default_factory=list)
     connectors: list[ConnectorInfo] = Field(default_factory=list)
+    monitored_endpoints: list[MonitoredEndpointInfo] = Field(default_factory=list)
     stream_status: StreamStatus = Field(default_factory=StreamStatus)
     generated_at: str
 
@@ -286,6 +364,8 @@ class IngestPayload(BaseModel):
     latency_ms: float = 180.0
     status_code: int = 200
     tenant_id: Optional[str] = None
+    tenant_name: Optional[str] = None
+    arr_usd: Optional[float] = None
     commit_sha: Optional[str] = None
     code_diff: Optional[str] = None
 

@@ -45,7 +45,21 @@ export function HealthMatrix({ services, tenants }: HealthMatrixProps) {
       </div>
 
       <div className="flex-1 divide-y divide-white/[0.06]">
-        {tab === "services"
+        {tab === "services" && services.length === 0 ? (
+          <div className="flex h-48 flex-col items-center justify-center px-3 text-center text-xs text-zinc-500">
+            <span>No live services ingested yet.</span>
+            <span className="mt-1 text-[11px] text-zinc-600">
+              Monitor a URL, connect Postgres, or stream SDK infra metrics.
+            </span>
+          </div>
+        ) : tab === "accounts" && tenants.length === 0 ? (
+          <div className="flex h-48 flex-col items-center justify-center px-3 text-center text-xs text-zinc-500">
+            <span>No enterprise tenant traffic ingested yet.</span>
+            <span className="mt-1 text-[11px] text-zinc-600">
+              Send tenant API logs via POST /api/v1/ingest/batch or attach an SLA endpoint.
+            </span>
+          </div>
+        ) : tab === "services"
           ? services.map((svc) => {
               const barPct = Math.min(100, Math.max(8, svc.cpu_pct));
               const barColor =

@@ -68,7 +68,7 @@ export function TelemetryChart({ timeseries, deployments }: TelemetryChartProps)
   }, [filteredData, deployments]);
 
   return (
-    <div className="flex h-full flex-col rounded-lg border border-white/[0.08] bg-[#0E0E11] p-4">
+    <div className="flex flex-col rounded-lg border border-white/[0.08] bg-[#0E0E11] p-4 lg:h-full">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div>
           <div className="flex items-center gap-2">
@@ -117,7 +117,17 @@ export function TelemetryChart({ timeseries, deployments }: TelemetryChartProps)
         </div>
       </div>
 
-      <div className="h-[264px] w-full flex-1">
+      <div className="h-[264px] min-h-[264px] w-full shrink-0 lg:flex-1">
+        {filteredData.length === 0 ? (
+          <div className="flex h-full flex-col items-center justify-center rounded border border-dashed border-white/[0.08] bg-[#09090B]/60 px-4 text-center">
+            <span className="font-mono text-xs text-zinc-400">
+              Awaiting live service or tenant telemetry points
+            </span>
+            <span className="mt-1 text-[11px] text-zinc-600">
+              Probe a URL, ingest API/cloud metrics, or toggle Preview Demo to inspect baseline curves.
+            </span>
+          </div>
+        ) : (
         <ResponsiveContainer width="100%" height="100%">
           <ComposedChart
             data={filteredData}
@@ -246,6 +256,7 @@ export function TelemetryChart({ timeseries, deployments }: TelemetryChartProps)
             />
           </ComposedChart>
         </ResponsiveContainer>
+        )}
       </div>
     </div>
   );

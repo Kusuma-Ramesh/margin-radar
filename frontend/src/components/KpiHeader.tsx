@@ -62,13 +62,13 @@ export function KpiHeader({ kpis, timeseries }: KpiHeaderProps) {
   return (
     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
       {/* 1. DAILY CLOUD BURN */}
-      <div className="flex h-[92px] flex-col justify-between rounded-lg border border-white/[0.08] bg-[#0E0E11] px-4 py-3">
+      <div className="flex min-h-[92px] flex-col justify-between gap-2 rounded-lg border border-white/[0.08] bg-[#0E0E11] px-4 py-3">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+          <span className="truncate text-[10px] font-medium uppercase tracking-wider text-zinc-400">
             DAILY CLOUD BURN
           </span>
           <span
-            className={`font-mono text-[10px] font-medium ${
+            className={`shrink-0 whitespace-nowrap font-mono text-[10px] font-medium ${
               burnElevated ? "text-rose-400" : "text-emerald-400"
             }`}
           >
@@ -77,12 +77,12 @@ export function KpiHeader({ kpis, timeseries }: KpiHeaderProps) {
           </span>
         </div>
         <div className="flex items-end justify-between gap-2">
-          <div>
-            <div className="font-mono text-xl font-semibold tracking-tight text-zinc-100 tabular-nums">
+          <div className="min-w-0">
+            <div className="truncate font-mono text-lg font-semibold tracking-tight text-zinc-100 tabular-nums xl:text-xl">
               {formatCurrency(kpis.daily_cloud_burn_usd)}
               <span className="ml-1 text-[11px] font-normal text-zinc-500">/day</span>
             </div>
-            <div className="font-mono text-[10px] text-zinc-500">
+            <div className="truncate font-mono text-[10px] text-zinc-500">
               Base {formatCurrency(kpis.baseline_daily_burn_usd)}/d
             </div>
           </div>
@@ -96,25 +96,25 @@ export function KpiHeader({ kpis, timeseries }: KpiHeaderProps) {
       </div>
 
       {/* 2. ENTERPRISE ARR AT RISK */}
-      <div className="flex h-[92px] flex-col justify-between rounded-lg border border-white/[0.08] bg-[#0E0E11] px-4 py-3">
+      <div className="flex min-h-[92px] flex-col justify-between gap-2 rounded-lg border border-white/[0.08] bg-[#0E0E11] px-4 py-3">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+          <span className="truncate text-[10px] font-medium uppercase tracking-wider text-zinc-400">
             ENTERPRISE ARR AT RISK
           </span>
           <span
-            className={`font-mono text-[10px] font-medium ${
+            className={`shrink-0 whitespace-nowrap font-mono text-[10px] font-medium ${
               kpis.at_risk_accounts_count > 0 ? "text-rose-400" : "text-emerald-400"
             }`}
           >
-            {kpis.at_risk_accounts_count} At-Risk Accounts
+            {kpis.at_risk_accounts_count} At-Risk
           </span>
         </div>
         <div className="flex items-end justify-between gap-2">
-          <div>
-            <div className="font-mono text-xl font-semibold tracking-tight text-zinc-100 tabular-nums">
+          <div className="min-w-0">
+            <div className="truncate font-mono text-lg font-semibold tracking-tight text-zinc-100 tabular-nums xl:text-xl">
               {formatCurrency(kpis.arr_at_risk_usd)}
             </div>
-            <div className="font-mono text-[10px] text-zinc-500">
+            <div className="truncate font-mono text-[10px] text-zinc-500">
               Severity-weighted exposure
             </div>
           </div>
@@ -128,13 +128,13 @@ export function KpiHeader({ kpis, timeseries }: KpiHeaderProps) {
       </div>
 
       {/* 3. ACTIVE MARGIN INCIDENTS */}
-      <div className="flex h-[92px] flex-col justify-between rounded-lg border border-white/[0.08] bg-[#0E0E11] px-4 py-3">
+      <div className="flex min-h-[92px] flex-col justify-between gap-2 rounded-lg border border-white/[0.08] bg-[#0E0E11] px-4 py-3">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+          <span className="truncate text-[10px] font-medium uppercase tracking-wider text-zinc-400">
             ACTIVE MARGIN INCIDENTS
           </span>
           <span
-            className={`font-mono text-[10px] font-medium ${
+            className={`shrink-0 whitespace-nowrap font-mono text-[10px] font-medium ${
               kpis.critical_incidents_count > 0 ? "text-rose-400" : "text-zinc-400"
             }`}
           >
@@ -142,41 +142,41 @@ export function KpiHeader({ kpis, timeseries }: KpiHeaderProps) {
           </span>
         </div>
         <div className="flex items-end justify-between gap-2">
-          <div>
-            <div className="font-mono text-xl font-semibold tracking-tight text-zinc-100 tabular-nums">
+          <div className="min-w-0">
+            <div className="truncate font-mono text-lg font-semibold tracking-tight text-zinc-100 tabular-nums xl:text-xl">
               {kpis.active_incidents_count}
               <span className="ml-1.5 text-[11px] font-normal text-zinc-500">open</span>
             </div>
-            <div className="font-mono text-[10px] text-zinc-500">
+            <div className="truncate font-mono text-[10px] text-zinc-500">
               FinOps + SLA Correlated
             </div>
           </div>
-          <span className="rounded border border-white/[0.08] bg-[#141418] px-2 py-0.5 font-mono text-[10px] text-zinc-400">
+          <span className="shrink-0 whitespace-nowrap rounded border border-white/[0.08] bg-[#141418] px-2 py-0.5 font-mono text-[10px] text-zinc-400">
             Z ≥ 2.8σ
           </span>
         </div>
       </div>
 
       {/* 4. GROSS MARGIN PROTECTED */}
-      <div className="flex h-[92px] flex-col justify-between rounded-lg border border-white/[0.08] bg-[#0E0E11] px-4 py-3">
+      <div className="flex min-h-[92px] flex-col justify-between gap-2 rounded-lg border border-white/[0.08] bg-[#0E0E11] px-4 py-3">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+          <span className="truncate text-[10px] font-medium uppercase tracking-wider text-zinc-400">
             GROSS MARGIN PROTECTED
           </span>
-          <span className="font-mono text-[10px] font-medium text-emerald-400">
+          <span className="shrink-0 whitespace-nowrap font-mono text-[10px] font-medium text-emerald-400">
             Health {kpis.net_margin_health_pct.toFixed(1)}%
           </span>
         </div>
         <div className="flex items-end justify-between gap-2">
-          <div>
-            <div className="font-mono text-xl font-semibold tracking-tight text-emerald-400 tabular-nums">
+          <div className="min-w-0">
+            <div className="truncate font-mono text-lg font-semibold tracking-tight text-emerald-400 tabular-nums xl:text-xl">
               {formatCurrency(kpis.margin_protected_usd)}
             </div>
-            <div className="font-mono text-[10px] text-zinc-500">
+            <div className="truncate font-mono text-[10px] text-zinc-500">
               Mitigated burn + saved ARR
             </div>
           </div>
-          <span className="rounded border border-emerald-500/20 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-400">
+          <span className="shrink-0 whitespace-nowrap rounded border border-emerald-500/20 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-400">
             GUARDRAILS
           </span>
         </div>
