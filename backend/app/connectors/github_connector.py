@@ -10,7 +10,7 @@ from typing import Any, Optional
 
 import httpx
 
-from ..database import get_connection, init_db
+from ..database import ensure_org_connectors, get_connection, get_current_org_id, init_db
 from ..github_scanner import normalize_github_repo
 from ..schemas import GitHubCommitFinding, GitHubScanResponse, GitHubStatusResponse
 from ..sql_analyzer import analyze_sql_and_diff
@@ -85,17 +85,20 @@ def persist_real_github_commits(
     commits: list[GitHubCommitFinding],
     target_service: str = "aws-rds-prod",
     db_path: str | None = None,
+    org_id: Optional[str] = None,
 ) -> int:
     """
     Persists real GitHub commits and static diff findings into deploy_commits,
-    deployments, sql_api_logs, stream_events, and connector_status.
+    deployments, sql_api_logs, stream_events, and connector_status scoped by org_id.
     Returns count of flagged commits.
     """
     init_db(db_path)
+    target_org = org_id or get_current_org_id()
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     flagged_count = 0
 
     with get_connection(db_path) as conn:
+        ensure_org_connectors(conn, target_org)
         for c in commits:
             if c.findings:
                 flagged_count += 1
@@ -106,11 +109,12 @@ def persist_real_github_commits(
             conn.execute(
                 """
                 INSERT OR REPLACE INTO deploy_commits (
-                    commit_sha, repo, author, timestamp, message, files_changed,
+                    org_id, commit_sha, repo, author, timestamp, message, files_changed,
                     diff_text, risk_score, findings_json, html_url, data_source
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'REAL_GITHUB')
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'REAL_GITHUB')
                 """,
                 (
+                    target_org,
                     c.short_sha,
                     repo,
                     c.author,
@@ -127,11 +131,12 @@ def persist_real_github_commits(
             conn.execute(
                 """
                 INSERT OR REPLACE INTO deployments (
-                    commit_sha, timestamp, author, repo, service_name, pr_title,
+                    org_id, commit_sha, timestamp, author, repo, service_name, pr_title,
                     diff_summary, changed_files, code_snippet, data_source
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'REAL_GITHUB')
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'REAL_GITHUB')
                 """,
                 (
+                    target_org,
                     c.short_sha,
                     ts_str,
                     c.author,
@@ -149,13 +154,14 @@ def persist_real_github_commits(
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO sql_api_logs (
-                        log_id, timestamp, service_name, tenant_id, tenant_name,
+                        log_id, org_id, timestamp, service_name, tenant_id, tenant_name,
                         query_fingerprint, execution_time_ms, rows_scanned,
                         error_code, endpoint, stack_hint, data_source
-                    ) VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, 'REAL_GITHUB')
+                    ) VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, 'REAL_GITHUB')
                     """,
                     (
-                        f"gh_{c.short_sha}",
+                        f"gh_{target_org}_{c.short_sha}",
+                        target_org,
                         now_iso,
                         target_service,
                         top_finding.matched_pattern,
@@ -170,13 +176,14 @@ def persist_real_github_commits(
             conn.execute(
                 """
                 INSERT OR REPLACE INTO stream_events (
-                    event_id, timestamp, source, data_source, service,
+                    event_id, org_id, timestamp, source, data_source, service,
                     tenant_id, tenant_name, hourly_cost_usd, latency_ms,
                     status_code, sql_query, z_score, triggered_incident_id
-                ) VALUES (?, ?, 'github_webhook', 'REAL_GITHUB', ?, NULL, NULL, ?, ?, ?, ?, ?, NULL)
+                ) VALUES (?, ?, ?, 'github_webhook', 'REAL_GITHUB', ?, NULL, NULL, ?, ?, ?, ?, ?, NULL)
                 """,
                 (
-                    f"evt_gh_{c.short_sha}",
+                    f"evt_gh_{target_org}_{c.short_sha}",
+                    target_org,
                     now_iso,
                     target_service,
                     0.0,
@@ -194,9 +201,9 @@ def persist_real_github_commits(
                 last_event_at = ?,
                 events_count = events_count + ?,
                 details = ?
-            WHERE connector_id = 'github'
+            WHERE org_id = ? AND connector_id = 'github'
             """,
-            (now_iso, len(commits), f"Synced {repo} ({flagged_count} flagged)"),
+            (now_iso, len(commits), f"Synced {repo} ({flagged_count} flagged)", target_org),
         )
 
     return flagged_count

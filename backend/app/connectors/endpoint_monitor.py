@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from ..database import get_connection, init_db
+from ..database import ensure_org_connectors, get_connection, get_current_org_id, init_db
 from ..schemas import MonitoredEndpointInfo
 from ..security import check_public_host_ssrf
 
@@ -64,16 +64,18 @@ def register_endpoint(
         f"ten_{clean_name.lower().replace(' ', '_')[:18]}" if tenant_name else None
     )
     endpoint_id = f"ep_{uuid.uuid4().hex[:8]}"
+    org_id = get_current_org_id()
     with get_connection(db_path) as conn:
         conn.execute(
             """
             INSERT INTO monitored_endpoints (
-                endpoint_id, name, url, service_name, tenant_id, tenant_name,
+                endpoint_id, org_id, name, url, service_name, tenant_id, tenant_name,
                 arr_usd, sla_ms, enabled
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
             """,
             (
                 endpoint_id,
+                org_id,
                 clean_name,
                 clean_url,
                 clean_svc,
@@ -89,17 +91,25 @@ def register_endpoint(
     return _row_to_endpoint(row)
 
 
-def list_endpoints(db_path: str | None = None) -> list[MonitoredEndpointInfo]:
+def list_endpoints(db_path: str | None = None, org_id: str | None = None) -> list[MonitoredEndpointInfo]:
     init_db(db_path)
+    target_org = org_id or get_current_org_id()
     with get_connection(db_path) as conn:
-        rows = conn.execute("SELECT * FROM monitored_endpoints ORDER BY name ASC").fetchall()
+        rows = conn.execute(
+            "SELECT * FROM monitored_endpoints WHERE org_id = ? ORDER BY name ASC",
+            (target_org,),
+        ).fetchall()
     return [_row_to_endpoint(r) for r in rows]
 
 
 def remove_endpoint(endpoint_id: str, db_path: str | None = None) -> bool:
     init_db(db_path)
+    org_id = get_current_org_id()
     with get_connection(db_path) as conn:
-        cur = conn.execute("DELETE FROM monitored_endpoints WHERE endpoint_id = ?", (endpoint_id,))
+        cur = conn.execute(
+            "DELETE FROM monitored_endpoints WHERE endpoint_id = ? AND org_id = ?",
+            (endpoint_id, org_id),
+        )
     return cur.rowcount > 0
 
 
@@ -138,6 +148,11 @@ async def probe_single_endpoint(
     def _persist() -> MonitoredEndpointInfo:
         init_db(db_path)
         with get_connection(db_path) as conn:
+            ep_row = conn.execute(
+                "SELECT org_id FROM monitored_endpoints WHERE endpoint_id = ?", (ep.endpoint_id,)
+            ).fetchone()
+            org_id = str(ep_row["org_id"]) if ep_row else get_current_org_id()
+            ensure_org_connectors(conn, org_id)
             conn.execute(
                 """
                 UPDATE monitored_endpoints
@@ -152,8 +167,8 @@ async def probe_single_endpoint(
             cpu_pct = min(96.0, round(28.0 + (latency_ms / max(100.0, ep.sla_ms)) * 38.0, 1))
             for ts_str in (prev_hour_iso, hour_iso):
                 existing = conn.execute(
-                    "SELECT id FROM cloud_telemetry WHERE timestamp = ? AND service_name = ?",
-                    (ts_str, ep.service_name),
+                    "SELECT id FROM cloud_telemetry WHERE org_id = ? AND timestamp = ? AND service_name = ?",
+                    (org_id, ts_str, ep.service_name),
                 ).fetchone()
                 if existing:
                     conn.execute(
@@ -168,11 +183,11 @@ async def probe_single_endpoint(
                     conn.execute(
                         """
                         INSERT INTO cloud_telemetry (
-                            timestamp, service_name, resource_id, cost_usd, cpu_pct,
+                            org_id, timestamp, service_name, resource_id, cost_usd, cpu_pct,
                             query_count, avg_latency_ms, is_injected, data_source
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'REAL_API_STREAM')
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'REAL_API_STREAM')
                         """,
-                        (ts_str, ep.service_name, ep.url[:64], est_cost, cpu_pct, 1, latency_ms, 1 if unhealthy else 0),
+                        (org_id, ts_str, ep.service_name, ep.url[:64], est_cost, cpu_pct, 1, latency_ms, 1 if unhealthy else 0),
                     )
 
             if ep.tenant_id or ep.tenant_name:
@@ -181,8 +196,8 @@ async def probe_single_endpoint(
                 err_pct = 9.0 if status_code >= 500 else (4.5 if status_code >= 400 else 0.15)
                 for ts_str in (prev_hour_iso, hour_iso):
                     existing_ten = conn.execute(
-                        "SELECT id FROM tenant_telemetry WHERE timestamp = ? AND tenant_id = ?",
-                        (ts_str, tid),
+                        "SELECT id FROM tenant_telemetry WHERE org_id = ? AND timestamp = ? AND tenant_id = ?",
+                        (org_id, ts_str, tid),
                     ).fetchone()
                     if existing_ten:
                         conn.execute(
@@ -197,23 +212,24 @@ async def probe_single_endpoint(
                         conn.execute(
                             """
                             INSERT INTO tenant_telemetry (
-                                timestamp, tenant_id, tenant_name, arr_usd, tier, api_requests,
+                                org_id, timestamp, tenant_id, tenant_name, arr_usd, tier, api_requests,
                                 error_rate_pct, p95_latency_ms, active_seats, licensed_seats, is_injected, data_source
-                            ) VALUES (?, ?, ?, ?, 'Enterprise', 1200, ?, ?, 90, 100, ?, 'REAL_API_STREAM')
+                            ) VALUES (?, ?, ?, ?, ?, 'Enterprise', 1200, ?, ?, 90, 100, ?, 'REAL_API_STREAM')
                             """,
-                            (ts_str, tid, tname, ep.arr_usd, err_pct, latency_ms, 1 if unhealthy else 0),
+                            (org_id, ts_str, tid, tname, ep.arr_usd, err_pct, latency_ms, 1 if unhealthy else 0),
                         )
 
             if unhealthy:
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO sql_api_logs (
-                        log_id, timestamp, service_name, tenant_id, tenant_name,
+                        log_id, org_id, timestamp, service_name, tenant_id, tenant_name,
                         query_fingerprint, execution_time_ms, rows_scanned, error_code, endpoint, stack_hint, data_source
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'REAL_API_STREAM')
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'REAL_API_STREAM')
                     """,
                     (
                         f"log_ep_{uuid.uuid4().hex[:8]}",
+                        org_id,
                         now_iso,
                         ep.service_name,
                         ep.tenant_id,
@@ -229,13 +245,14 @@ async def probe_single_endpoint(
             conn.execute(
                 """
                 INSERT INTO stream_events (
-                    event_id, timestamp, source, data_source, service,
+                    event_id, org_id, timestamp, source, data_source, service,
                     tenant_id, tenant_name, hourly_cost_usd, latency_ms,
                     status_code, sql_query, z_score, triggered_incident_id
-                ) VALUES (?, ?, 'webhook_ingest', 'REAL_API_STREAM', ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                ) VALUES (?, ?, ?, 'webhook_ingest', 'REAL_API_STREAM', ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                 """,
                 (
                     f"evt_ep_{uuid.uuid4().hex[:8]}",
+                    org_id,
                     now_iso,
                     ep.service_name,
                     ep.tenant_id,
@@ -251,9 +268,9 @@ async def probe_single_endpoint(
                 """
                 UPDATE connector_status
                 SET connected = 1, last_event_at = ?, events_count = events_count + 1, details = ?
-                WHERE connector_id = 'endpoint_monitor'
+                WHERE org_id = ? AND connector_id = 'endpoint_monitor'
                 """,
-                (now_iso, f"Last probe {ep.name}: HTTP {status_code} ({latency_ms}ms)"),
+                (now_iso, f"Last probe {ep.name}: HTTP {status_code} ({latency_ms}ms)", org_id),
             )
             row = conn.execute(
                 "SELECT * FROM monitored_endpoints WHERE endpoint_id = ?", (ep.endpoint_id,)

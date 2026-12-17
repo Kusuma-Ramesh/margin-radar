@@ -8,7 +8,7 @@ from typing import Any, Optional
 
 import asyncpg
 
-from ..database import get_connection, init_db
+from ..database import ensure_org_connectors, get_connection, get_current_org_id, init_db
 from ..schemas import PostgresStatusResponse
 from ..simulator import SERVICES, is_db_seeded, seed_telemetry
 from ..sql_analyzer import analyze_sql_and_diff
@@ -123,8 +123,13 @@ def evaluate_pg_stat_rows(
                 }
             )
 
+    org_id = get_current_org_id()
     with get_connection(db_path) as conn:
-        row = conn.execute("SELECT MAX(timestamp) AS max_ts FROM cloud_telemetry").fetchone()
+        ensure_org_connectors(conn, org_id)
+        row = conn.execute(
+            "SELECT MAX(timestamp) AS max_ts FROM cloud_telemetry WHERE org_id = ?",
+            (org_id,),
+        ).fetchone()
         if row and row["max_ts"]:
             latest_ts_str = str(row["max_ts"])
             latest_ts = datetime.fromisoformat(latest_ts_str.replace("Z", "+00:00"))
@@ -147,8 +152,8 @@ def evaluate_pg_stat_rows(
 
         for ts_str in window_ts:
             existing = conn.execute(
-                "SELECT id FROM cloud_telemetry WHERE timestamp = ? AND service_name = ?",
-                (ts_str, target_service),
+                "SELECT id FROM cloud_telemetry WHERE org_id = ? AND timestamp = ? AND service_name = ?",
+                (org_id, ts_str, target_service),
             ).fetchone()
             if existing:
                 conn.execute(
@@ -163,11 +168,11 @@ def evaluate_pg_stat_rows(
                 conn.execute(
                     """
                     INSERT INTO cloud_telemetry (
-                        timestamp, service_name, resource_id, cost_usd, cpu_pct,
+                        org_id, timestamp, service_name, resource_id, cost_usd, cpu_pct,
                         query_count, avg_latency_ms, is_injected, data_source
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'REAL_POSTGRES')
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'REAL_POSTGRES')
                     """,
-                    (ts_str, target_service, f"{target_service}-pg", hourly_cost, cpu_pct, max(100, sum(int(r.get("calls") or 0) for r in rows)), round(max_exec_ms, 1), is_inj),
+                    (org_id, ts_str, target_service, f"{target_service}-pg", hourly_cost, cpu_pct, max(100, sum(int(r.get("calls") or 0) for r in rows)), round(max_exec_ms, 1), is_inj),
                 )
 
         for sp in spikes[:5]:
@@ -175,13 +180,14 @@ def evaluate_pg_stat_rows(
             conn.execute(
                 """
                 INSERT OR REPLACE INTO sql_api_logs (
-                    log_id, timestamp, service_name, tenant_id, tenant_name,
+                    log_id, org_id, timestamp, service_name, tenant_id, tenant_name,
                     query_fingerprint, execution_time_ms, rows_scanned,
                     error_code, endpoint, stack_hint, data_source
-                ) VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, ?, 'pg_stat_statements', ?, 'REAL_POSTGRES')
+                ) VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, 'pg_stat_statements', ?, 'REAL_POSTGRES')
                 """,
                 (
-                    f"pg_{sp['qid'][:10]}",
+                    f"pg_{org_id}_{sp['qid'][:10]}",
+                    org_id,
                     (latest_ts - timedelta(minutes=4)).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     target_service,
                     sp["query"],
@@ -197,13 +203,14 @@ def evaluate_pg_stat_rows(
         conn.execute(
             """
             INSERT INTO stream_events (
-                event_id, timestamp, source, data_source, service,
+                event_id, org_id, timestamp, source, data_source, service,
                 tenant_id, tenant_name, hourly_cost_usd, latency_ms,
                 status_code, sql_query, z_score, triggered_incident_id
-            ) VALUES (?, ?, 'batch_sdk', 'REAL_POSTGRES', ?, NULL, NULL, ?, ?, ?, ?, ?, NULL)
+            ) VALUES (?, ?, ?, 'batch_sdk', 'REAL_POSTGRES', ?, NULL, NULL, ?, ?, ?, ?, ?, NULL)
             """,
             (
                 f"evt_pg_{uuid.uuid4().hex[:8]}",
+                org_id,
                 now_iso,
                 target_service,
                 hourly_cost,
@@ -221,12 +228,13 @@ def evaluate_pg_stat_rows(
                 last_event_at = ?,
                 events_count = events_count + ?,
                 details = ?
-            WHERE connector_id = 'postgres'
+            WHERE org_id = ? AND connector_id = 'postgres'
             """,
             (
                 now_iso,
                 max(1, len(rows)),
                 f"Polling pg_stat_statements ({len(rows)} queries, {len(spikes)} spikes)",
+                org_id,
             ),
         )
 

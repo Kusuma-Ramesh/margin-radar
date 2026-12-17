@@ -9,17 +9,23 @@ import React, {
   useState,
 } from "react";
 import {
+  AuthRegisterRequest,
   DashboardResponse,
   DataMode,
   Incident,
   IncidentStatus,
   ScenarioType,
+  UserSummary,
   fetchAuthStatus,
+  fetchDemoPreview,
   fetchOverview,
   loginAdmin,
+  loginUser,
   pollAllConnectors,
+  registerUser,
   resetEnvironment,
   setStoredAdminToken,
+  setStoredIngestKey,
   simulateScenario,
   switchDataMode,
   toggleLiveStream,
@@ -58,12 +64,31 @@ interface TelemetryContextValue {
   setCommandPaletteOpen: React.Dispatch<React.SetStateAction<boolean>>;
   authRequired: boolean;
   authenticated: boolean;
+  currentUser: UserSummary | null;
+  isPreviewMode: boolean;
   authError: string | null;
+  clearAuthError: () => void;
   unlockWorkspace: (passcode: string) => Promise<void>;
+  loginAccount: (email: string, password: string) => Promise<void>;
+  registerAccount: (payload: AuthRegisterRequest) => Promise<void>;
+  enterPreviewDemo: () => Promise<void>;
+  exitPreviewDemo: () => void;
   lockSignOut: () => void;
 }
 
 const TelemetryContext = createContext<TelemetryContextValue | null>(null);
+
+function extractApiErrorMessage(err: unknown, fallback: string): string {
+  if (!(err instanceof Error)) return fallback;
+  const raw = err.message.replace(/^API \d+:\s*/, "");
+  try {
+    const parsed = JSON.parse(raw) as { detail?: string };
+    if (parsed?.detail) return parsed.detail;
+  } catch {
+    // non-JSON error body
+  }
+  return raw || fallback;
+}
 
 export function TelemetryProvider({ children }: { children: React.ReactNode }) {
   const [data, setData] = useState<DashboardResponse | null>(null);
@@ -79,7 +104,11 @@ export function TelemetryProvider({ children }: { children: React.ReactNode }) {
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [authRequired, setAuthRequired] = useState(false);
   const [authenticated, setAuthenticated] = useState(true);
+  const [currentUser, setCurrentUser] = useState<UserSummary | null>(null);
+  const [isPreviewMode, setIsPreviewMode] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+
+  const clearAuthError = useCallback(() => setAuthError(null), []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -96,10 +125,12 @@ export function TelemetryProvider({ children }: { children: React.ReactNode }) {
       const auth = await fetchAuthStatus();
       setAuthRequired(auth.auth_required);
       setAuthenticated(auth.authenticated);
+      setCurrentUser(auth.user ?? null);
       if (auth.auth_required && !auth.authenticated) {
         setLoading(false);
         return;
       }
+      setIsPreviewMode(false);
       const overview = await fetchOverview();
       setData(overview);
     } catch (err) {
@@ -110,6 +141,7 @@ export function TelemetryProvider({ children }: { children: React.ReactNode }) {
       if (msg.startsWith("API 401:")) {
         setAuthRequired(true);
         setAuthenticated(false);
+        setCurrentUser(null);
         setStoredAdminToken("");
       } else {
         setError(msg);
@@ -125,26 +157,93 @@ export function TelemetryProvider({ children }: { children: React.ReactNode }) {
       try {
         const res = await loginAdmin(passcode);
         setStoredAdminToken(res.token);
+        setIsPreviewMode(false);
         setAuthenticated(true);
         setAuthRequired(true);
+        setCurrentUser(res.user ?? null);
         setLoading(true);
         await refresh();
         showToast("Workspace unlocked");
       } catch (err) {
         setAuthError(
-          err instanceof Error && err.message.includes("401")
-            ? "Invalid admin passcode"
-            : err instanceof Error
-            ? err.message
-            : "Authentication failed"
+          extractApiErrorMessage(err, "Invalid workspace admin passcode")
         );
       }
     },
     [refresh, showToast]
   );
 
+  const loginAccount = useCallback(
+    async (email: string, password: string) => {
+      setAuthError(null);
+      try {
+        const res = await loginUser(email, password);
+        setStoredAdminToken(res.token);
+        setIsPreviewMode(false);
+        setAuthenticated(true);
+        setAuthRequired(true);
+        setCurrentUser(res.user ?? null);
+        setLoading(true);
+        await refresh();
+        showToast(`Signed in to ${res.org_name ?? "workspace"}`);
+      } catch (err) {
+        setAuthError(extractApiErrorMessage(err, "Invalid email or password."));
+      }
+    },
+    [refresh, showToast]
+  );
+
+  const registerAccount = useCallback(
+    async (payload: AuthRegisterRequest) => {
+      setAuthError(null);
+      try {
+        const res = await registerUser(payload);
+        setStoredAdminToken(res.token);
+        if (res.plaintext_api_key) {
+          setStoredIngestKey(res.plaintext_api_key);
+        }
+        setIsPreviewMode(false);
+        setAuthenticated(true);
+        setAuthRequired(true);
+        setCurrentUser(res.user ?? null);
+        setLoading(true);
+        await refresh();
+        showToast(
+          `Workspace '${res.org_name ?? payload.org_name}' created with isolated API key`
+        );
+      } catch (err) {
+        setAuthError(extractApiErrorMessage(err, "Registration failed."));
+      }
+    },
+    [refresh, showToast]
+  );
+
+  const enterPreviewDemo = useCallback(async () => {
+    setAuthError(null);
+    setLoading(true);
+    try {
+      const previewData = await fetchDemoPreview();
+      setIsPreviewMode(true);
+      setData(previewData);
+      showToast("Viewing isolated read-only Demo Sandbox");
+    } catch (err) {
+      setAuthError(extractApiErrorMessage(err, "Unable to load demo preview."));
+    } finally {
+      setLoading(false);
+    }
+  }, [showToast]);
+
+  const exitPreviewDemo = useCallback(() => {
+    setIsPreviewMode(false);
+    setData(null);
+    setSelectedIncidentId(null);
+  }, []);
+
   const lockSignOut = useCallback(() => {
     setStoredAdminToken("");
+    setStoredIngestKey("");
+    setCurrentUser(null);
+    setIsPreviewMode(false);
     setAuthenticated(false);
     setData(null);
   }, []);
@@ -154,7 +253,8 @@ export function TelemetryProvider({ children }: { children: React.ReactNode }) {
   }, [refresh]);
 
   // Continuous 3s polling when backend stream engine is active and workspace is unlocked
-  const streamActive = (data?.stream_status?.active ?? false) && authenticated;
+  const streamActive =
+    (data?.stream_status?.active ?? false) && authenticated && !isPreviewMode;
   useEffect(() => {
     if (!streamActive) return;
     const timer = setInterval(() => {
@@ -329,8 +429,15 @@ export function TelemetryProvider({ children }: { children: React.ReactNode }) {
         setCommandPaletteOpen,
         authRequired,
         authenticated,
+        currentUser,
+        isPreviewMode,
         authError,
+        clearAuthError,
         unlockWorkspace,
+        loginAccount,
+        registerAccount,
+        enterPreviewDemo,
+        exitPreviewDemo,
         lockSignOut,
       }}
     >

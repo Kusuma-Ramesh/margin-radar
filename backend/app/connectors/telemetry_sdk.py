@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
-from ..database import get_connection, init_db
+from ..database import ensure_org_connectors, get_connection, get_current_org_id, init_db
 from ..schemas import BatchIngestRequest, DataSourceBadge, StaticFinding
 from ..simulator import SERVICES, TENANTS
 from ..sql_analyzer import analyze_sql_and_diff
@@ -22,6 +22,7 @@ def process_batch_ingest(
     explicit data_source provenance ('REAL_API_STREAM' or 'REAL_POSTGRES').
     """
     init_db(db_path)
+    org_id = get_current_org_id()
 
     has_sql = any(bool(item.sql_query and item.sql_query.strip()) for item in req.api_logs)
     source_badge: DataSourceBadge = req.source_label or (
@@ -33,7 +34,11 @@ def process_batch_ingest(
     seen_rules: set[str] = set()
 
     with get_connection(db_path) as conn:
-        row = conn.execute("SELECT MAX(timestamp) AS max_ts FROM cloud_telemetry").fetchone()
+        ensure_org_connectors(conn, org_id)
+        row = conn.execute(
+            "SELECT MAX(timestamp) AS max_ts FROM cloud_telemetry WHERE org_id = ?",
+            (org_id,),
+        ).fetchone()
         if row and row["max_ts"]:
             latest_ts_str = str(row["max_ts"])
             latest_ts = datetime.fromisoformat(latest_ts_str.replace("Z", "+00:00"))
@@ -61,8 +66,8 @@ def process_batch_ingest(
 
                 for ts_str in window_ts:
                     existing = conn.execute(
-                        "SELECT id FROM cloud_telemetry WHERE timestamp = ? AND service_name = ?",
-                        (ts_str, svc_name),
+                        "SELECT id FROM cloud_telemetry WHERE org_id = ? AND timestamp = ? AND service_name = ?",
+                        (org_id, ts_str, svc_name),
                     ).fetchone()
                     if existing:
                         conn.execute(
@@ -77,23 +82,24 @@ def process_batch_ingest(
                         conn.execute(
                             """
                             INSERT INTO cloud_telemetry (
-                                timestamp, service_name, resource_id, cost_usd, cpu_pct,
+                                org_id, timestamp, service_name, resource_id, cost_usd, cpu_pct,
                                 query_count, avg_latency_ms, is_injected, data_source
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
-                            (ts_str, svc_name, res_id, round(avg_cost, 2), round(avg_cpu, 1), 120000, 55.0, is_spike, source_badge),
+                            (org_id, ts_str, svc_name, res_id, round(avg_cost, 2), round(avg_cpu, 1), 120000, 55.0, is_spike, source_badge),
                         )
 
                 conn.execute(
                     """
                     INSERT INTO stream_events (
-                        event_id, timestamp, source, data_source, service,
+                        event_id, org_id, timestamp, source, data_source, service,
                         tenant_id, tenant_name, hourly_cost_usd, latency_ms,
                         status_code, sql_query, z_score, triggered_incident_id
-                    ) VALUES (?, ?, 'batch_sdk', ?, ?, NULL, NULL, ?, 0.0, 200, ?, 0.0, NULL)
+                    ) VALUES (?, ?, ?, 'batch_sdk', ?, ?, NULL, NULL, ?, 0.0, 200, ?, 0.0, NULL)
                     """,
                     (
                         f"evt_sdk_{uuid.uuid4().hex[:8]}",
+                        org_id,
                         wall_now,
                         source_badge,
                         svc_name,
@@ -122,12 +128,10 @@ def process_batch_ingest(
                 req_volume = max(len(items) * 250, ten_def["base_requests"] if ten_def else 18000)
                 is_anom = 1 if (err_rate_pct >= 2.5 or p95_ms >= 650.0) else 0
 
-                # Upsert real tenant metrics directly for the active window without polluting
-                # real workspaces with synthetic baseline rows
                 for ts_str in window_ts:
                     existing_ten = conn.execute(
-                        "SELECT id FROM tenant_telemetry WHERE timestamp = ? AND tenant_id = ?",
-                        (ts_str, tid),
+                        "SELECT id FROM tenant_telemetry WHERE org_id = ? AND timestamp = ? AND tenant_id = ?",
+                        (org_id, ts_str, tid),
                     ).fetchone()
                     if existing_ten:
                         conn.execute(
@@ -143,11 +147,12 @@ def process_batch_ingest(
                         conn.execute(
                             """
                             INSERT INTO tenant_telemetry (
-                                timestamp, tenant_id, tenant_name, arr_usd, tier, api_requests,
+                                org_id, timestamp, tenant_id, tenant_name, arr_usd, tier, api_requests,
                                 error_rate_pct, p95_latency_ms, active_seats, licensed_seats, is_injected, data_source
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
+                                org_id,
                                 ts_str,
                                 tid,
                                 t_name,
@@ -180,13 +185,14 @@ def process_batch_ingest(
                         conn.execute(
                             """
                             INSERT OR REPLACE INTO sql_api_logs (
-                                log_id, timestamp, service_name, tenant_id, tenant_name,
+                                log_id, org_id, timestamp, service_name, tenant_id, tenant_name,
                                 query_fingerprint, execution_time_ms, rows_scanned,
                                 error_code, endpoint, stack_hint, data_source
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 f"log_sdk_{uuid.uuid4().hex[:8]}",
+                                org_id,
                                 (latest_ts - timedelta(minutes=8)).strftime("%Y-%m-%dT%H:%M:%SZ"),
                                 item.service,
                                 tid,
@@ -204,13 +210,14 @@ def process_batch_ingest(
                     conn.execute(
                         """
                         INSERT INTO stream_events (
-                            event_id, timestamp, source, data_source, service,
+                            event_id, org_id, timestamp, source, data_source, service,
                             tenant_id, tenant_name, hourly_cost_usd, latency_ms,
                             status_code, sql_query, z_score, triggered_incident_id
-                        ) VALUES (?, ?, 'batch_sdk', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                        ) VALUES (?, ?, ?, 'batch_sdk', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                         """,
                         (
                             f"evt_sdk_{uuid.uuid4().hex[:8]}",
+                            org_id,
                             item.timestamp or wall_now,
                             item_source,
                             item.service,
@@ -224,7 +231,7 @@ def process_batch_ingest(
                         ),
                     )
 
-        # Update connector status rows
+        # Update connector status rows for this org
         if req.api_logs or req.infra_metrics:
             conn.execute(
                 """
@@ -233,12 +240,13 @@ def process_batch_ingest(
                     last_event_at = ?,
                     events_count = events_count + ?,
                     details = ?
-                WHERE connector_id = 'api_stream'
+                WHERE org_id = ? AND connector_id = 'api_stream'
                 """,
                 (
                     wall_now,
                     len(req.api_logs) + len(req.infra_metrics),
                     f"Active batch ingest ({len(req.api_logs)} logs, {len(req.infra_metrics)} infra)",
+                    org_id,
                 ),
             )
         if has_sql:
@@ -249,9 +257,9 @@ def process_batch_ingest(
                     last_event_at = ?,
                     events_count = events_count + ?,
                     details = 'PostgreSQL query fingerprints & row scans streaming'
-                WHERE connector_id = 'postgres'
+                WHERE org_id = ? AND connector_id = 'postgres'
                 """,
-                (wall_now, sum(1 for i in req.api_logs if i.sql_query)),
+                (wall_now, sum(1 for i in req.api_logs if i.sql_query), org_id),
             )
 
     return len(req.api_logs), len(req.infra_metrics), source_badge, all_findings

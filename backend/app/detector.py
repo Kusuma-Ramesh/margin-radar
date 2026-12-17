@@ -13,7 +13,15 @@ from typing import Any, Optional
 import numpy as np
 import pandas as pd
 
-from .database import get_connection, get_db_path, get_default_data_mode, is_vercel_runtime
+from .database import (
+    DEFAULT_ORG_ID,
+    ensure_org_connectors,
+    get_connection,
+    get_current_org_id,
+    get_db_path,
+    get_default_data_mode,
+    is_vercel_runtime,
+)
 from .schemas import (
     AnalyzeResponse,
     BenchmarkResponse,
@@ -74,26 +82,37 @@ def _classify_severity(total_exposure: float, max_z: float) -> SeverityLevel:
 
 
 def get_data_mode(db_path: str | None = None) -> DataMode:
+    org_id = get_current_org_id()
     with get_connection(db_path) as conn:
         row = conn.execute(
-            "SELECT value FROM app_settings WHERE key = 'data_mode'"
+            "SELECT data_mode FROM organizations WHERE org_id = ?", (org_id,)
         ).fetchone()
-    val = str(row["value"]).strip().upper() if row else get_default_data_mode()
+        if not row and org_id == DEFAULT_ORG_ID:
+            row = conn.execute(
+                "SELECT value AS data_mode FROM app_settings WHERE key = 'data_mode'"
+            ).fetchone()
+    val = str(row["data_mode"]).strip().upper() if row else get_default_data_mode()
     if val == "DEMO_SANDBOX":
         return "DEMO_SANDBOX"
     return "LIVE_REAL_SOURCES"
 
 
 def set_data_mode(mode: str, db_path: str | None = None) -> DataMode:
+    org_id = get_current_org_id()
     normalized: DataMode = "DEMO_SANDBOX" if mode.strip().upper() == "DEMO_SANDBOX" else "LIVE_REAL_SOURCES"
     with get_connection(db_path) as conn:
         conn.execute(
-            """
-            INSERT INTO app_settings (key, value) VALUES ('data_mode', ?)
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value
-            """,
-            (normalized,),
+            "UPDATE organizations SET data_mode = ? WHERE org_id = ?",
+            (normalized, org_id),
         )
+        if org_id == DEFAULT_ORG_ID:
+            conn.execute(
+                """
+                INSERT INTO app_settings (key, value) VALUES ('data_mode', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (normalized,),
+            )
     return normalized
 
 
@@ -105,8 +124,13 @@ def _normalize_source(raw: Optional[str]) -> DataSourceBadge:
 
 
 def load_connectors(db_path: str | None = None) -> list[ConnectorInfo]:
+    org_id = get_current_org_id()
     with get_connection(db_path) as conn:
-        rows = conn.execute("SELECT * FROM connector_status ORDER BY connector_id ASC").fetchall()
+        ensure_org_connectors(conn, org_id)
+        rows = conn.execute(
+            "SELECT * FROM connector_status WHERE org_id = ? ORDER BY connector_id ASC",
+            (org_id,),
+        ).fetchall()
     return [
         ConnectorInfo(
             connector_id=str(r["connector_id"]),
@@ -136,7 +160,11 @@ def _resolve_incident_source(
 def load_org_config(db_path: str | None = None) -> OrgConfigResponse:
     from .security import is_admin_auth_required, mask_api_key
 
+    org_id = get_current_org_id()
     with get_connection(db_path) as conn:
+        org_row = conn.execute(
+            "SELECT * FROM organizations WHERE org_id = ?", (org_id,)
+        ).fetchone()
         rows = conn.execute(
             """
             SELECT key, value FROM app_settings
@@ -144,17 +172,32 @@ def load_org_config(db_path: str | None = None) -> OrgConfigResponse:
             """
         ).fetchall()
     kv = {str(r["key"]): str(r["value"]) for r in rows}
-    env_key = os.environ.get("MARGIN_RADAR_API_KEY", "").strip()
-    key_configured = bool(env_key or kv.get("ingest_api_key_hash", "").strip())
-    masked = mask_api_key(env_key) if env_key else (kv.get("ingest_api_key_preview", "").strip() or None)
+    env_key = os.environ.get("MARGIN_RADAR_API_KEY", "").strip() if org_id == DEFAULT_ORG_ID else ""
+
+    if org_row is not None:
+        org_name = str(org_row["org_name"] or "Your Organization")
+        environment = str(org_row["environment"] or "production")
+        key_hash = str(org_row["ingest_api_key_hash"] or "").strip()
+        key_preview = str(org_row["ingest_api_key_preview"] or "").strip() or None
+        enforce_flag = int(org_row["enforce_ingest_key"] or 0) == 1
+    else:
+        org_name = kv.get("org_name") or "Your Organization"
+        environment = kv.get("environment") or "production"
+        key_hash = kv.get("ingest_api_key_hash", "").strip()
+        key_preview = kv.get("ingest_api_key_preview", "").strip() or None
+        enforce_flag = kv.get("enforce_ingest_key", "0") == "1"
+
+    key_configured = bool(env_key or key_hash)
+    masked = mask_api_key(env_key) if env_key else key_preview
     ephemeral = is_vercel_runtime() and not db_path
     storage_backend = "vercel_tmp_sqlite" if ephemeral else f"sqlite ({Path(db_path or get_db_path()).name})"
     return OrgConfigResponse(
-        org_name=kv.get("org_name") or "Your Organization",
-        environment=kv.get("environment") or "production",
+        org_id=org_id,
+        org_name=org_name,
+        environment=environment,
         ingest_api_key_configured=key_configured,
         masked_ingest_api_key=masked if key_configured else None,
-        enforce_ingest_key=(kv.get("enforce_ingest_key", "0") == "1" or bool(env_key)) and key_configured,
+        enforce_ingest_key=(enforce_flag or bool(env_key)) and key_configured,
         admin_auth_required=is_admin_auth_required(db_path),
         storage_backend=storage_backend,
         is_ephemeral_storage=ephemeral,
@@ -162,9 +205,11 @@ def load_org_config(db_path: str | None = None) -> OrgConfigResponse:
 
 
 def load_monitored_endpoints(db_path: str | None = None) -> list[MonitoredEndpointInfo]:
+    org_id = get_current_org_id()
     with get_connection(db_path) as conn:
         rows = conn.execute(
-            "SELECT * FROM monitored_endpoints ORDER BY name ASC"
+            "SELECT * FROM monitored_endpoints WHERE org_id = ? ORDER BY name ASC",
+            (org_id,),
         ).fetchall()
     return [
         MonitoredEndpointInfo(
@@ -190,21 +235,32 @@ def load_frames(
     db_path: str | None = None,
     real_only: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, dict[str, dict[str, Any]]]:
-    real_filter = " WHERE data_source NOT IN ('SANDBOX_SIM', 'SANDBOX SIM')" if real_only else ""
+    org_id = get_current_org_id()
+    real_filter = " AND data_source NOT IN ('SANDBOX_SIM', 'SANDBOX SIM')" if real_only else ""
     with get_connection(db_path) as conn:
         cloud_df = pd.read_sql_query(
-            f"SELECT * FROM cloud_telemetry{real_filter} ORDER BY timestamp ASC", conn
+            f"SELECT * FROM cloud_telemetry WHERE org_id = ?{real_filter} ORDER BY timestamp ASC",
+            conn,
+            params=(org_id,),
         )
         tenant_df = pd.read_sql_query(
-            f"SELECT * FROM tenant_telemetry{real_filter} ORDER BY timestamp ASC", conn
+            f"SELECT * FROM tenant_telemetry WHERE org_id = ?{real_filter} ORDER BY timestamp ASC",
+            conn,
+            params=(org_id,),
         )
         deploy_df = pd.read_sql_query(
-            f"SELECT * FROM deployments{real_filter} ORDER BY timestamp DESC", conn
+            f"SELECT * FROM deployments WHERE org_id = ?{real_filter} ORDER BY timestamp DESC",
+            conn,
+            params=(org_id,),
         )
         logs_df = pd.read_sql_query(
-            f"SELECT * FROM sql_api_logs{real_filter} ORDER BY timestamp DESC", conn
+            f"SELECT * FROM sql_api_logs WHERE org_id = ?{real_filter} ORDER BY timestamp DESC",
+            conn,
+            params=(org_id,),
         )
-        action_rows = conn.execute("SELECT * FROM incident_actions").fetchall()
+        action_rows = conn.execute(
+            "SELECT * FROM incident_actions WHERE org_id = ?", (org_id,)
+        ).fetchall()
         actions = {
             row["incident_id"]: {
                 "status": row["status"],
@@ -788,9 +844,11 @@ def detect_and_correlate(
         for inc in incidents
         if inc.evidence.correlated_deployment is not None
     }
+    org_id = get_current_org_id()
     with get_connection(db_path) as conn:
         gh_rows = conn.execute(
-            "SELECT * FROM deploy_commits WHERE data_source IN ('REAL_GITHUB', 'REAL GITHUB') AND risk_score > 0 ORDER BY timestamp DESC LIMIT 10"
+            "SELECT * FROM deploy_commits WHERE org_id = ? AND data_source IN ('REAL_GITHUB', 'REAL GITHUB') AND risk_score > 0 ORDER BY timestamp DESC LIMIT 10",
+            (org_id,),
         ).fetchall()
     for gr in gh_rows:
         sha = str(gr["commit_sha"])
@@ -1084,9 +1142,11 @@ def build_dashboard_payload(
     if data_mode == "LIVE_REAL_SOURCES":
         stream_events = [ev for ev in stream_events if ev.data_source != "SANDBOX_SIM"]
 
+    org_id = get_current_org_id()
     with get_connection(db_path) as conn:
         dep_rows = conn.execute(
-            "SELECT commit_sha, timestamp, service_name, pr_title, author, data_source FROM deployments ORDER BY timestamp DESC LIMIT 20"
+            "SELECT commit_sha, timestamp, service_name, pr_title, author, data_source FROM deployments WHERE org_id = ? ORDER BY timestamp DESC LIMIT 20",
+            (org_id,),
         ).fetchall()
         for dr in dep_rows:
             d_src = _normalize_source(str(dr["data_source"]))
@@ -1137,9 +1197,11 @@ def build_dashboard_payload(
 
 
 def load_stream_events(db_path: str | None = None, limit: int = 50) -> list[StreamEvent]:
+    org_id = get_current_org_id()
     with get_connection(db_path) as conn:
         rows = conn.execute(
-            "SELECT * FROM stream_events ORDER BY timestamp DESC LIMIT ?", (limit,)
+            "SELECT * FROM stream_events WHERE org_id = ? ORDER BY timestamp DESC LIMIT ?",
+            (org_id, limit),
         ).fetchall()
     return [
         StreamEvent(

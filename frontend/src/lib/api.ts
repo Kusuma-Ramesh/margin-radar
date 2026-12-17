@@ -211,6 +211,7 @@ export interface ConnectorInfo {
 }
 
 export interface OrgConfig {
+  org_id?: string;
   org_name: string;
   environment: string;
   ingest_api_key_configured: boolean;
@@ -237,15 +238,38 @@ export interface OrgConfigUpdateRequest {
   disable_admin_auth?: boolean;
 }
 
+export interface UserSummary {
+  user_id: string;
+  email: string;
+  full_name: string;
+  org_id: string;
+  role: string;
+}
+
+export interface AuthRegisterRequest {
+  email: string;
+  password: string;
+  full_name: string;
+  org_name: string;
+  environment?: string;
+}
+
 export interface AuthStatusResponse {
   auth_required: boolean;
   authenticated: boolean;
+  public_signup_enabled?: boolean;
+  user?: UserSummary | null;
+  org_name?: string | null;
 }
 
 export interface AuthLoginResponse {
   authenticated: boolean;
   token: string;
   expires_at: number;
+  user?: UserSummary | null;
+  org_id?: string | null;
+  org_name?: string | null;
+  plaintext_api_key?: string | null;
 }
 
 export interface MonitoredEndpoint {
@@ -541,11 +565,34 @@ export function fetchAuthStatus(): Promise<AuthStatusResponse> {
   return requestJson<AuthStatusResponse>("/api/auth/status");
 }
 
+export function registerUser(
+  payload: AuthRegisterRequest
+): Promise<AuthLoginResponse> {
+  return requestJson<AuthLoginResponse>("/api/auth/register", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function loginUser(
+  email: string,
+  password: string
+): Promise<AuthLoginResponse> {
+  return requestJson<AuthLoginResponse>("/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ email, password }),
+  });
+}
+
 export function loginAdmin(passcode: string): Promise<AuthLoginResponse> {
   return requestJson<AuthLoginResponse>("/api/auth/login", {
     method: "POST",
     body: JSON.stringify({ passcode }),
   });
+}
+
+export function fetchDemoPreview(): Promise<DashboardResponse> {
+  return requestJson<DashboardResponse>("/api/demo/preview");
 }
 
 export function fetchOverview(): Promise<DashboardResponse> {

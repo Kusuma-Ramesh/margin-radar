@@ -4,11 +4,28 @@ import hashlib
 import os
 import sqlite3
 from contextlib import contextmanager
+from contextvars import ContextVar, Token
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "margin_radar.db"
 VERCEL_TMP_DB_PATH = Path("/tmp/margin_radar.db")
+DEFAULT_ORG_ID = "org_default"
+
+_CURRENT_ORG_ID: ContextVar[str] = ContextVar("current_org_id", default=DEFAULT_ORG_ID)
+
+
+def get_current_org_id() -> str:
+    return _CURRENT_ORG_ID.get() or DEFAULT_ORG_ID
+
+
+def set_current_org_id(org_id: str) -> Token[str]:
+    return _CURRENT_ORG_ID.set((org_id or DEFAULT_ORG_ID).strip() or DEFAULT_ORG_ID)
+
+
+def reset_current_org_id(token: Token[str]) -> None:
+    _CURRENT_ORG_ID.reset(token)
 
 
 def is_vercel_runtime() -> bool:
@@ -56,12 +73,57 @@ def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
+def _table_has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    return column in cols
+
+
+def ensure_org_connectors(conn: sqlite3.Connection, org_id: str) -> None:
+    conn.executemany(
+        """
+        INSERT OR IGNORE INTO connector_status (
+            org_id, connector_id, label, data_source, connected, last_event_at, events_count, details
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            (org_id, "github", "GitHub Live Poller", "REAL_GITHUB", 0, None, 0, "Awaiting repo connect or push webhook"),
+            (org_id, "api_stream", "Application Telemetry SDK", "REAL_API_STREAM", 0, None, 0, "POST /api/v1/ingest/batch"),
+            (org_id, "postgres", "PostgreSQL pg_stat_statements", "REAL_POSTGRES", 0, None, 0, "Awaiting PostgreSQL connection"),
+            (org_id, "endpoint_monitor", "Live Endpoint & SLA Probe", "REAL_API_STREAM", 0, None, 0, "Awaiting monitored URLs"),
+        ],
+    )
+
+
 def init_db(db_path: str | None = None) -> None:
     with get_connection(db_path) as conn:
         conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS organizations (
+                org_id TEXT PRIMARY KEY,
+                org_name TEXT NOT NULL,
+                environment TEXT NOT NULL DEFAULT 'production',
+                data_mode TEXT NOT NULL DEFAULT 'LIVE_REAL_SOURCES',
+                ingest_api_key_hash TEXT NOT NULL DEFAULT '',
+                ingest_api_key_preview TEXT NOT NULL DEFAULT '',
+                enforce_ingest_key INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS users (
+                user_id TEXT PRIMARY KEY,
+                email TEXT UNIQUE NOT NULL,
+                full_name TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                org_id TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'owner',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_users_org
+                ON users(org_id);
+
             CREATE TABLE IF NOT EXISTS cloud_telemetry (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                org_id TEXT NOT NULL DEFAULT 'org_default',
                 timestamp TEXT NOT NULL,
                 service_name TEXT NOT NULL,
                 resource_id TEXT NOT NULL,
@@ -77,6 +139,7 @@ def init_db(db_path: str | None = None) -> None:
 
             CREATE TABLE IF NOT EXISTS tenant_telemetry (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                org_id TEXT NOT NULL DEFAULT 'org_default',
                 timestamp TEXT NOT NULL,
                 tenant_id TEXT NOT NULL,
                 tenant_name TEXT NOT NULL,
@@ -94,7 +157,8 @@ def init_db(db_path: str | None = None) -> None:
                 ON tenant_telemetry(tenant_id, timestamp);
 
             CREATE TABLE IF NOT EXISTS deployments (
-                commit_sha TEXT PRIMARY KEY,
+                org_id TEXT NOT NULL DEFAULT 'org_default',
+                commit_sha TEXT NOT NULL,
                 timestamp TEXT NOT NULL,
                 author TEXT NOT NULL,
                 repo TEXT NOT NULL,
@@ -103,13 +167,15 @@ def init_db(db_path: str | None = None) -> None:
                 diff_summary TEXT NOT NULL,
                 changed_files TEXT NOT NULL,
                 code_snippet TEXT NOT NULL,
-                data_source TEXT NOT NULL DEFAULT 'SANDBOX_SIM'
+                data_source TEXT NOT NULL DEFAULT 'SANDBOX_SIM',
+                PRIMARY KEY (org_id, commit_sha)
             );
             CREATE INDEX IF NOT EXISTS idx_deploy_ts_svc
                 ON deployments(service_name, timestamp);
 
             CREATE TABLE IF NOT EXISTS deploy_commits (
-                commit_sha TEXT PRIMARY KEY,
+                org_id TEXT NOT NULL DEFAULT 'org_default',
+                commit_sha TEXT NOT NULL,
                 repo TEXT NOT NULL,
                 author TEXT NOT NULL,
                 timestamp TEXT NOT NULL,
@@ -119,11 +185,13 @@ def init_db(db_path: str | None = None) -> None:
                 risk_score INTEGER NOT NULL DEFAULT 0,
                 findings_json TEXT NOT NULL DEFAULT '[]',
                 html_url TEXT NOT NULL DEFAULT '',
-                data_source TEXT NOT NULL DEFAULT 'REAL_GITHUB'
+                data_source TEXT NOT NULL DEFAULT 'REAL_GITHUB',
+                PRIMARY KEY (org_id, commit_sha)
             );
 
             CREATE TABLE IF NOT EXISTS sql_api_logs (
                 log_id TEXT PRIMARY KEY,
+                org_id TEXT NOT NULL DEFAULT 'org_default',
                 timestamp TEXT NOT NULL,
                 service_name TEXT NOT NULL,
                 tenant_id TEXT,
@@ -140,14 +208,17 @@ def init_db(db_path: str | None = None) -> None:
                 ON sql_api_logs(service_name, timestamp);
 
             CREATE TABLE IF NOT EXISTS incident_actions (
-                incident_id TEXT PRIMARY KEY,
+                org_id TEXT NOT NULL DEFAULT 'org_default',
+                incident_id TEXT NOT NULL,
                 status TEXT NOT NULL,
                 remediated_usd REAL NOT NULL DEFAULT 0.0,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (org_id, incident_id)
             );
 
             CREATE TABLE IF NOT EXISTS stream_events (
                 event_id TEXT PRIMARY KEY,
+                org_id TEXT NOT NULL DEFAULT 'org_default',
                 timestamp TEXT NOT NULL,
                 source TEXT NOT NULL,
                 service TEXT NOT NULL,
@@ -165,13 +236,15 @@ def init_db(db_path: str | None = None) -> None:
                 ON stream_events(timestamp DESC);
 
             CREATE TABLE IF NOT EXISTS connector_status (
-                connector_id TEXT PRIMARY KEY,
+                org_id TEXT NOT NULL DEFAULT 'org_default',
+                connector_id TEXT NOT NULL,
                 label TEXT NOT NULL,
                 data_source TEXT NOT NULL,
                 connected INTEGER NOT NULL DEFAULT 0,
                 last_event_at TEXT,
                 events_count INTEGER NOT NULL DEFAULT 0,
-                details TEXT NOT NULL DEFAULT ''
+                details TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (org_id, connector_id)
             );
 
             CREATE TABLE IF NOT EXISTS app_settings (
@@ -181,6 +254,7 @@ def init_db(db_path: str | None = None) -> None:
 
             CREATE TABLE IF NOT EXISTS monitored_endpoints (
                 endpoint_id TEXT PRIMARY KEY,
+                org_id TEXT NOT NULL DEFAULT 'org_default',
                 name TEXT NOT NULL,
                 url TEXT NOT NULL,
                 service_name TEXT NOT NULL,
@@ -197,28 +271,105 @@ def init_db(db_path: str | None = None) -> None:
             """
         )
 
-        # Safe column migrations for existing SQLite files
+        # Safe migrations for pre-existing single-org SQLite files
+        for tbl in ("cloud_telemetry", "tenant_telemetry", "sql_api_logs", "stream_events", "monitored_endpoints"):
+            _ensure_column(conn, tbl, "org_id", "TEXT NOT NULL DEFAULT 'org_default'")
+
+        if not _table_has_column(conn, "deployments", "org_id"):
+            conn.executescript(
+                """
+                ALTER TABLE deployments RENAME TO _deployments_legacy;
+                CREATE TABLE deployments (
+                    org_id TEXT NOT NULL DEFAULT 'org_default',
+                    commit_sha TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    repo TEXT NOT NULL,
+                    service_name TEXT NOT NULL,
+                    pr_title TEXT NOT NULL,
+                    diff_summary TEXT NOT NULL,
+                    changed_files TEXT NOT NULL,
+                    code_snippet TEXT NOT NULL,
+                    data_source TEXT NOT NULL DEFAULT 'SANDBOX_SIM',
+                    PRIMARY KEY (org_id, commit_sha)
+                );
+                INSERT INTO deployments (org_id, commit_sha, timestamp, author, repo, service_name, pr_title, diff_summary, changed_files, code_snippet, data_source)
+                SELECT 'org_default', commit_sha, timestamp, author, repo, service_name, pr_title, diff_summary, changed_files, code_snippet, COALESCE(data_source, 'SANDBOX_SIM') FROM _deployments_legacy;
+                DROP TABLE _deployments_legacy;
+                CREATE INDEX IF NOT EXISTS idx_deploy_ts_svc ON deployments(service_name, timestamp);
+                """
+            )
+
+        if not _table_has_column(conn, "deploy_commits", "org_id"):
+            conn.executescript(
+                """
+                ALTER TABLE deploy_commits RENAME TO _deploy_commits_legacy;
+                CREATE TABLE deploy_commits (
+                    org_id TEXT NOT NULL DEFAULT 'org_default',
+                    commit_sha TEXT NOT NULL,
+                    repo TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    files_changed TEXT NOT NULL,
+                    diff_text TEXT NOT NULL,
+                    risk_score INTEGER NOT NULL DEFAULT 0,
+                    findings_json TEXT NOT NULL DEFAULT '[]',
+                    html_url TEXT NOT NULL DEFAULT '',
+                    data_source TEXT NOT NULL DEFAULT 'REAL_GITHUB',
+                    PRIMARY KEY (org_id, commit_sha)
+                );
+                INSERT INTO deploy_commits (org_id, commit_sha, repo, author, timestamp, message, files_changed, diff_text, risk_score, findings_json, html_url, data_source)
+                SELECT 'org_default', commit_sha, repo, author, timestamp, message, files_changed, diff_text, risk_score, findings_json, html_url, COALESCE(data_source, 'REAL_GITHUB') FROM _deploy_commits_legacy;
+                DROP TABLE _deploy_commits_legacy;
+                """
+            )
+
+        if not _table_has_column(conn, "incident_actions", "org_id"):
+            conn.executescript(
+                """
+                ALTER TABLE incident_actions RENAME TO _incident_actions_legacy;
+                CREATE TABLE incident_actions (
+                    org_id TEXT NOT NULL DEFAULT 'org_default',
+                    incident_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    remediated_usd REAL NOT NULL DEFAULT 0.0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (org_id, incident_id)
+                );
+                INSERT INTO incident_actions (org_id, incident_id, status, remediated_usd, updated_at)
+                SELECT 'org_default', incident_id, status, remediated_usd, updated_at FROM _incident_actions_legacy;
+                DROP TABLE _incident_actions_legacy;
+                """
+            )
+
+        if not _table_has_column(conn, "connector_status", "org_id"):
+            conn.executescript(
+                """
+                ALTER TABLE connector_status RENAME TO _connector_status_legacy;
+                CREATE TABLE connector_status (
+                    org_id TEXT NOT NULL DEFAULT 'org_default',
+                    connector_id TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    data_source TEXT NOT NULL,
+                    connected INTEGER NOT NULL DEFAULT 0,
+                    last_event_at TEXT,
+                    events_count INTEGER NOT NULL DEFAULT 0,
+                    details TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (org_id, connector_id)
+                );
+                INSERT INTO connector_status (org_id, connector_id, label, data_source, connected, last_event_at, events_count, details)
+                SELECT 'org_default', connector_id, label, data_source, connected, last_event_at, events_count, details FROM _connector_status_legacy;
+                DROP TABLE _connector_status_legacy;
+                """
+            )
+
         for tbl in ("cloud_telemetry", "tenant_telemetry", "deployments", "sql_api_logs", "stream_events"):
             _ensure_column(conn, tbl, "data_source", "TEXT NOT NULL DEFAULT 'SANDBOX_SIM'")
 
-        # Normalize any legacy space-separated source labels in SQLite
         for tbl in ("cloud_telemetry", "tenant_telemetry", "deployments", "deploy_commits", "sql_api_logs", "stream_events", "connector_status"):
             conn.execute(f"UPDATE {tbl} SET data_source = REPLACE(data_source, ' ', '_') WHERE data_source LIKE '% %'")
 
-        # Ensure default connector rows exist
-        conn.executemany(
-            """
-            INSERT OR IGNORE INTO connector_status (
-                connector_id, label, data_source, connected, last_event_at, events_count, details
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                ("github", "GitHub Live Poller", "REAL_GITHUB", 0, None, 0, "Awaiting repo connect or push webhook"),
-                ("api_stream", "Application Telemetry SDK", "REAL_API_STREAM", 0, None, 0, "POST /api/v1/ingest/batch"),
-                ("postgres", "PostgreSQL pg_stat_statements", "REAL_POSTGRES", 0, None, 0, "Awaiting PostgreSQL connection"),
-                ("endpoint_monitor", "Live Endpoint & SLA Probe", "REAL_API_STREAM", 0, None, 0, "Awaiting monitored URLs"),
-            ],
-        )
         default_org = os.environ.get("DEFAULT_ORG_NAME", "Your Organization").strip() or "Your Organization"
         default_env = os.environ.get("DEFAULT_ENVIRONMENT", "production").strip() or "production"
         default_api_key = os.environ.get("MARGIN_RADAR_API_KEY", "").strip()
@@ -228,6 +379,27 @@ def init_db(db_path: str | None = None) -> None:
             if len(default_api_key) > 12
             else ("***" if default_api_key else "")
         )
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO organizations (
+                org_id, org_name, environment, data_mode,
+                ingest_api_key_hash, ingest_api_key_preview, enforce_ingest_key, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                DEFAULT_ORG_ID,
+                default_org,
+                default_env,
+                get_default_data_mode(),
+                default_key_hash,
+                default_key_preview,
+                1 if default_api_key else 0,
+                now_iso,
+            ),
+        )
+        ensure_org_connectors(conn, DEFAULT_ORG_ID)
+
         conn.executemany(
             "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)",
             [
@@ -240,7 +412,6 @@ def init_db(db_path: str | None = None) -> None:
                 ("admin_passcode_hash", ""),
             ],
         )
-        # Migrate any legacy plaintext ingest_api_key to SHA-256 hash and clear plaintext
         legacy_row = conn.execute(
             "SELECT value FROM app_settings WHERE key = 'ingest_api_key'"
         ).fetchone()
@@ -259,19 +430,26 @@ def init_db(db_path: str | None = None) -> None:
             conn.execute("DELETE FROM app_settings WHERE key = 'ingest_api_key'")
 
 
-def clear_all_data(db_path: str | None = None, include_endpoints: bool = False) -> None:
+def clear_all_data(
+    db_path: str | None = None,
+    include_endpoints: bool = False,
+    org_id: str | None = None,
+) -> None:
+    target_org = org_id or get_current_org_id()
     with get_connection(db_path) as conn:
-        conn.executescript(
-            """
-            DELETE FROM cloud_telemetry;
-            DELETE FROM tenant_telemetry;
-            DELETE FROM deployments;
-            DELETE FROM deploy_commits;
-            DELETE FROM sql_api_logs;
-            DELETE FROM incident_actions;
-            DELETE FROM stream_events;
-            UPDATE connector_status SET connected = 0, last_event_at = NULL, events_count = 0;
-            """
+        for tbl in (
+            "cloud_telemetry",
+            "tenant_telemetry",
+            "deployments",
+            "deploy_commits",
+            "sql_api_logs",
+            "incident_actions",
+            "stream_events",
+        ):
+            conn.execute(f"DELETE FROM {tbl} WHERE org_id = ?", (target_org,))
+        conn.execute(
+            "UPDATE connector_status SET connected = 0, last_event_at = NULL, events_count = 0 WHERE org_id = ?",
+            (target_org,),
         )
         if include_endpoints:
-            conn.execute("DELETE FROM monitored_endpoints")
+            conn.execute("DELETE FROM monitored_endpoints WHERE org_id = ?", (target_org,))

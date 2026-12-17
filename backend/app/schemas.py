@@ -210,6 +210,7 @@ class ConnectorInfo(BaseModel):
 
 
 class OrgConfigResponse(BaseModel):
+    org_id: str = "org_default"
     org_name: str = "Your Organization"
     environment: str = "production"
     ingest_api_key_configured: bool = False
@@ -236,19 +237,44 @@ class OrgConfigRevealResponse(OrgConfigResponse):
     admin_session_token: Optional[str] = None
 
 
+class UserSummary(BaseModel):
+    user_id: str
+    email: str
+    full_name: str
+    org_id: str
+    role: str = "owner"
+
+
+class AuthRegisterRequest(BaseModel):
+    email: str
+    password: str
+    full_name: str
+    org_name: str
+    environment: str = "production"
+
+
 class AuthStatusResponse(BaseModel):
     auth_required: bool
     authenticated: bool
+    public_signup_enabled: bool = True
+    user: Optional[UserSummary] = None
+    org_name: Optional[str] = None
 
 
 class AuthLoginRequest(BaseModel):
-    passcode: str
+    email: Optional[str] = None
+    password: Optional[str] = None
+    passcode: Optional[str] = None
 
 
 class AuthLoginResponse(BaseModel):
     authenticated: bool
     token: str
     expires_at: int
+    user: Optional[UserSummary] = None
+    org_id: Optional[str] = None
+    org_name: Optional[str] = None
+    plaintext_api_key: Optional[str] = None
 
 
 class MonitoredEndpointCreate(BaseModel):

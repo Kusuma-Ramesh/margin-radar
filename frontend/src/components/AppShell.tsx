@@ -64,8 +64,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     setCommandPaletteOpen,
     authRequired,
     authenticated,
+    currentUser,
+    isPreviewMode,
     authError,
+    clearAuthError,
     unlockWorkspace,
+    loginAccount,
+    registerAccount,
+    enterPreviewDemo,
+    exitPreviewDemo,
     lockSignOut,
   } = useTelemetry();
 
@@ -73,6 +80,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [demoMenuOpen, setDemoMenuOpen] = useState(false);
   const [customModalOpen, setCustomModalOpen] = useState(false);
   const [connectModalOpen, setConnectModalOpen] = useState(false);
+  const [authTab, setAuthTab] = useState<"signin" | "signup" | "passcode">("signin");
+  const [emailInput, setEmailInput] = useState("");
+  const [passwordInput, setPasswordInput] = useState("");
+  const [fullNameInput, setFullNameInput] = useState("");
+  const [orgNameInput, setOrgNameInput] = useState("");
+  const [envInput, setEnvInput] = useState("production");
   const [passcodeInput, setPasscodeInput] = useState("");
   const [unlocking, setUnlocking] = useState(false);
 
@@ -81,8 +94,36 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const latencyMs = data?.stream_status?.detector_latency_ms ?? 0;
   const pageTitle = PAGE_TITLES[pathname] ?? "Command Center";
 
-  if (authRequired && !authenticated) {
-    const handleUnlock = async (e: React.FormEvent) => {
+  if (authRequired && !authenticated && !isPreviewMode) {
+    const handleSignIn = async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!emailInput.trim() || !passwordInput) return;
+      setUnlocking(true);
+      try {
+        await loginAccount(emailInput.trim(), passwordInput);
+      } finally {
+        setUnlocking(false);
+      }
+    };
+
+    const handleSignUp = async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!emailInput.trim() || !passwordInput || !fullNameInput.trim() || !orgNameInput.trim()) return;
+      setUnlocking(true);
+      try {
+        await registerAccount({
+          email: emailInput.trim(),
+          password: passwordInput,
+          full_name: fullNameInput.trim(),
+          org_name: orgNameInput.trim(),
+          environment: envInput.trim() || "production",
+        });
+      } finally {
+        setUnlocking(false);
+      }
+    };
+
+    const handleUnlockPasscode = async (e: React.FormEvent) => {
       e.preventDefault();
       if (!passcodeInput.trim()) return;
       setUnlocking(true);
@@ -95,57 +136,261 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     };
 
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#09090B] px-4 text-zinc-100">
-        <div className="w-full max-w-sm rounded-xl border border-white/[0.08] bg-[#0E0E11] p-6 shadow-2xl">
+      <div className="flex min-h-screen items-center justify-center bg-[#09090B] px-4 py-10 text-zinc-100">
+        <div className="w-full max-w-md rounded-xl border border-white/[0.08] bg-[#0E0E11] p-6 shadow-2xl">
           <div className="flex items-center gap-3">
             <img
               src="/logo.png"
               alt="MarginRadar"
-              width={36}
-              height={36}
-              className="h-9 w-9 shrink-0 rounded-lg object-cover ring-1 ring-white/[0.12]"
+              width={40}
+              height={40}
+              className="h-10 w-10 shrink-0 rounded-lg object-cover ring-1 ring-white/[0.12]"
             />
             <div>
-              <h1 className="flex items-center gap-1.5 text-sm font-semibold tracking-tight text-zinc-100">
-                <Lock className="h-3.5 w-3.5 text-emerald-400" />
-                MarginRadar Workspace Locked
+              <h1 className="text-base font-semibold tracking-tight text-zinc-100">
+                MarginRadar
               </h1>
-              <p className="text-[11px] text-zinc-400">
-                Enter your organization admin passcode to continue.
+              <p className="text-xs text-zinc-400">
+                Create an isolated workspace for your organization or sign in.
               </p>
             </div>
           </div>
 
-          <form onSubmit={handleUnlock} className="mt-5 space-y-3">
-            <div>
-              <label className="mb-1 block font-mono text-[10px] uppercase tracking-wider text-zinc-400">
-                Admin Passcode
-              </label>
-              <input
-                type="password"
-                autoFocus
-                value={passcodeInput}
-                onChange={(e) => setPasscodeInput(e.target.value)}
-                placeholder="••••••••"
-                className="w-full rounded-md border border-white/[0.1] bg-[#09090B] px-3 py-2 font-mono text-xs text-zinc-100 focus:border-white/[0.3] focus:outline-none"
-              />
-            </div>
-
-            {authError && (
-              <div className="flex items-center gap-1.5 rounded border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300">
-                <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-                <span>{authError}</span>
-              </div>
-            )}
-
+          {/* Auth Mode Tabs */}
+          <div className="mt-5 grid grid-cols-2 rounded-lg border border-white/[0.08] bg-[#09090B] p-1 text-xs font-medium">
             <button
-              type="submit"
-              disabled={unlocking || !passcodeInput.trim()}
-              className="w-full rounded-md bg-zinc-100 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-white disabled:opacity-60"
+              type="button"
+              onClick={() => {
+                clearAuthError();
+                setAuthTab("signin");
+              }}
+              className={`rounded-md py-1.5 transition ${
+                authTab === "signin"
+                  ? "bg-[#141418] text-zinc-100 shadow-sm"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
             >
-              {unlocking ? "Verifying..." : "Unlock Workspace"}
+              Sign In
             </button>
-          </form>
+            <button
+              type="button"
+              onClick={() => {
+                clearAuthError();
+                setAuthTab("signup");
+              }}
+              className={`rounded-md py-1.5 transition ${
+                authTab === "signup"
+                  ? "bg-[#141418] text-zinc-100 shadow-sm"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              Create Organization
+            </button>
+          </div>
+
+          {authTab === "signin" && (
+            <form onSubmit={handleSignIn} className="mt-4 space-y-3">
+              <div>
+                <label className="mb-1 block font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+                  Work Email
+                </label>
+                <input
+                  type="email"
+                  required
+                  autoFocus
+                  value={emailInput}
+                  onChange={(e) => setEmailInput(e.target.value)}
+                  placeholder="you@company.com"
+                  className="w-full rounded-md border border-white/[0.1] bg-[#09090B] px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-white/[0.3] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+                  Password
+                </label>
+                <input
+                  type="password"
+                  required
+                  value={passwordInput}
+                  onChange={(e) => setPasswordInput(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full rounded-md border border-white/[0.1] bg-[#09090B] px-3 py-2 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-white/[0.3] focus:outline-none"
+                />
+              </div>
+
+              {authError && (
+                <div className="flex items-center gap-1.5 rounded border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300">
+                  <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                  <span>{authError}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={unlocking || !emailInput.trim() || !passwordInput}
+                className="w-full rounded-md bg-zinc-100 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-white disabled:opacity-60"
+              >
+                {unlocking ? "Signing In..." : "Sign In to Workspace"}
+              </button>
+            </form>
+          )}
+
+          {authTab === "signup" && (
+            <form onSubmit={handleSignUp} className="mt-4 space-y-3">
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="mb-1 block font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+                    Full Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    autoFocus
+                    value={fullNameInput}
+                    onChange={(e) => setFullNameInput(e.target.value)}
+                    placeholder="Alex Rivera"
+                    className="w-full rounded-md border border-white/[0.1] bg-[#09090B] px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-white/[0.3] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+                    Environment
+                  </label>
+                  <select
+                    value={envInput}
+                    onChange={(e) => setEnvInput(e.target.value)}
+                    className="w-full rounded-md border border-white/[0.1] bg-[#09090B] px-2.5 py-2 text-xs text-zinc-100 focus:border-white/[0.3] focus:outline-none"
+                  >
+                    <option value="production">production</option>
+                    <option value="staging">staging</option>
+                    <option value="dev">dev</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="mb-1 block font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+                  Organization Name
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={orgNameInput}
+                  onChange={(e) => setOrgNameInput(e.target.value)}
+                  placeholder="Acme Cloud Inc."
+                  className="w-full rounded-md border border-white/[0.1] bg-[#09090B] px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-white/[0.3] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+                  Work Email
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={emailInput}
+                  onChange={(e) => setEmailInput(e.target.value)}
+                  placeholder="alex@acmecloud.io"
+                  className="w-full rounded-md border border-white/[0.1] bg-[#09090B] px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-white/[0.3] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+                  Password (min 8 chars)
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  value={passwordInput}
+                  onChange={(e) => setPasswordInput(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full rounded-md border border-white/[0.1] bg-[#09090B] px-3 py-2 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-white/[0.3] focus:outline-none"
+                />
+              </div>
+
+              {authError && (
+                <div className="flex items-center gap-1.5 rounded border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300">
+                  <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                  <span>{authError}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={
+                  unlocking ||
+                  !fullNameInput.trim() ||
+                  !orgNameInput.trim() ||
+                  !emailInput.trim() ||
+                  passwordInput.length < 8
+                }
+                className="w-full rounded-md bg-emerald-500 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-60"
+              >
+                {unlocking
+                  ? "Provisioning Org Workspace..."
+                  : "Create Workspace & API Key"}
+              </button>
+            </form>
+          )}
+
+          {authTab === "passcode" && (
+            <form onSubmit={handleUnlockPasscode} className="mt-4 space-y-3">
+              <div>
+                <label className="mb-1 block font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+                  Self-Hosted Admin Passcode
+                </label>
+                <input
+                  type="password"
+                  autoFocus
+                  value={passcodeInput}
+                  onChange={(e) => setPasscodeInput(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full rounded-md border border-white/[0.1] bg-[#09090B] px-3 py-2 font-mono text-xs text-zinc-100 focus:border-white/[0.3] focus:outline-none"
+                />
+              </div>
+
+              {authError && (
+                <div className="flex items-center gap-1.5 rounded border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300">
+                  <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                  <span>{authError}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={unlocking || !passcodeInput.trim()}
+                className="w-full rounded-md bg-zinc-100 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-white disabled:opacity-60"
+              >
+                {unlocking ? "Verifying..." : "Unlock Default Workspace"}
+              </button>
+            </form>
+          )}
+
+          <div className="mt-5 space-y-2 border-t border-white/[0.08] pt-4">
+            <button
+              type="button"
+              onClick={enterPreviewDemo}
+              className="flex w-full items-center justify-center gap-1.5 rounded-md border border-white/[0.1] bg-[#09090B] py-2 text-xs font-medium text-zinc-200 transition hover:border-white/[0.2] hover:bg-[#141418]"
+            >
+              <Play className="h-3 w-3 text-emerald-400" />
+              <span>Preview Read-Only Demo Sandbox</span>
+            </button>
+
+            <div className="flex items-center justify-between pt-1 text-[11px] text-zinc-500">
+              <span>PBKDF2-SHA256 + row-level org isolation</span>
+              <button
+                type="button"
+                onClick={() => {
+                  clearAuthError();
+                  setAuthTab(authTab === "passcode" ? "signin" : "passcode");
+                }}
+                className="inline-flex items-center gap-1 text-zinc-400 hover:text-zinc-200"
+              >
+                <Lock className="h-3 w-3" />
+                <span>{authTab === "passcode" ? "Back to Email" : "Admin Passcode"}</span>
+              </button>
+            </div>
+          </div>
         </div>
       </div>
     );
@@ -474,14 +719,33 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <RotateCcw className="h-3.5 w-3.5" />
             </button>
 
-            {authRequired && (
+            {(authRequired || currentUser) && !isPreviewMode && (
+              <div className="flex shrink-0 items-center gap-1.5">
+                {currentUser && (
+                  <span
+                    title={`${currentUser.full_name} (${currentUser.email})`}
+                    className="hidden max-w-[140px] truncate rounded border border-white/[0.08] bg-[#0E0E11] px-2 py-0.5 font-mono text-[10px] text-zinc-400 xl:inline-block"
+                  >
+                    {currentUser.email}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={lockSignOut}
+                  title="Sign out of workspace"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-white/[0.08] bg-transparent px-2 py-1 text-xs text-zinc-400 transition hover:bg-[#141418] hover:text-rose-300"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+            {isPreviewMode && (
               <button
                 type="button"
-                onClick={lockSignOut}
-                title="Lock workspace"
-                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-white/[0.08] bg-transparent px-2 py-1 text-xs text-zinc-400 transition hover:bg-[#141418] hover:text-rose-300"
+                onClick={exitPreviewDemo}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400"
               >
-                <LogOut className="h-3.5 w-3.5" />
+                <span>Sign In / Sign Up</span>
               </button>
             )}
           </div>
@@ -489,6 +753,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
         {/* Page Body */}
         <div className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-4 lg:px-6">
+          {isPreviewMode && (
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-100">
+              <span>
+                <strong className="font-semibold">Read-Only Demo Sandbox:</strong> Viewing isolated sample incidents. Create an organization account to connect real GitHub repos, PostgreSQL, or API streams.
+              </span>
+              <button
+                type="button"
+                onClick={exitPreviewDemo}
+                className="rounded bg-emerald-500 px-2.5 py-1 font-semibold text-zinc-950 hover:bg-emerald-400"
+              >
+                Create Organization / Sign In
+              </button>
+            </div>
+          )}
           {toast && (
             <div className="mb-3 flex items-center justify-between rounded-md border border-white/[0.08] bg-[#0E0E11] px-3 py-2 text-xs text-zinc-200">
               <div className="flex items-center gap-2">

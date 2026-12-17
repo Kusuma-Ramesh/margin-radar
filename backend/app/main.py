@@ -36,7 +36,18 @@ from .connectors.postgres_collector import (
     get_postgres_status,
 )
 from .connectors.telemetry_sdk import process_batch_ingest
-from .database import clear_all_data, get_connection, get_default_data_mode, init_db, is_vercel_runtime
+from .database import (
+    DEFAULT_ORG_ID,
+    clear_all_data,
+    ensure_org_connectors,
+    get_connection,
+    get_current_org_id,
+    get_default_data_mode,
+    init_db,
+    is_vercel_runtime,
+    reset_current_org_id,
+    set_current_org_id,
+)
 from .detector import (
     analyze_sql_and_diff,
     build_dashboard_payload,
@@ -54,6 +65,7 @@ from .schemas import (
     AnalyzeResponse,
     AuthLoginRequest,
     AuthLoginResponse,
+    AuthRegisterRequest,
     AuthStatusResponse,
     BatchIngestRequest,
     BatchIngestResponse,
@@ -87,6 +99,7 @@ from .schemas import (
     StreamStatus,
     StreamToggleRequest,
     StreamToggleResponse,
+    UserSummary,
 )
 from .simulator import (
     emit_live_tick,
@@ -99,16 +112,22 @@ from .simulator import (
 from .synthesizer import clear_synthesis_cache, synthesize_remediation
 from .security import (
     AUTH_RATE_LIMITER,
+    EMAIL_REGEX,
     INGEST_RATE_LIMITER,
+    decode_session_token,
     extract_bearer_or_header,
     get_admin_passcode_hash,
+    hash_password,
     hash_secret,
     is_admin_auth_required,
+    is_public_auth_required,
     issue_admin_session_token,
+    issue_user_session_token,
     mask_api_key,
     verify_admin_request,
     verify_admin_session_token,
     verify_ingest_api_key,
+    verify_password,
 )
 
 STREAM_INTERVAL_SECONDS = 3
@@ -289,19 +308,27 @@ app.add_middleware(
 )
 
 
-def _record_self_telemetry_event(path: str, method: str, status_code: int, latency_ms: float) -> None:
+def _record_self_telemetry_event(
+    path: str,
+    method: str,
+    status_code: int,
+    latency_ms: float,
+    org_id: str = DEFAULT_ORG_ID,
+) -> None:
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
         with get_connection() as conn:
+            ensure_org_connectors(conn, org_id)
             conn.execute(
                 """
                 INSERT INTO stream_events (
-                    event_id, timestamp, source, data_source, service,
+                    org_id, event_id, timestamp, source, data_source, service,
                     tenant_id, tenant_name, hourly_cost_usd, latency_ms,
                     status_code, sql_query, z_score, triggered_incident_id
-                ) VALUES (?, ?, 'webhook_ingest', 'REAL_API_STREAM', 'aws-eks-workers', NULL, NULL, 58.0, ?, ?, ?, 0.25, NULL)
+                ) VALUES (?, ?, ?, 'webhook_ingest', 'REAL_API_STREAM', 'aws-eks-workers', NULL, NULL, 58.0, ?, ?, ?, 0.25, NULL)
                 """,
                 (
+                    org_id,
                     f"evt_self_{uuid.uuid4().hex[:8]}",
                     now_iso,
                     round(latency_ms, 2),
@@ -316,9 +343,9 @@ def _record_self_telemetry_event(path: str, method: str, status_code: int, laten
                     last_event_at = ?,
                     events_count = events_count + 1,
                     details = 'Self-instrumented FastAPI production traffic'
-                WHERE connector_id = 'api_stream'
+                WHERE org_id = ? AND connector_id = 'api_stream'
                 """,
-                (now_iso,),
+                (now_iso, org_id),
             )
     except Exception:
         pass
@@ -329,6 +356,17 @@ async def self_telemetry_middleware(request: Request, call_next):
     path = request.url.path
     t0 = time.perf_counter()
     status_code = 500
+    target_org: Optional[str] = None
+    try:
+        token = extract_bearer_or_header(request, "x-admin-token")
+        session = decode_session_token(token) if token else None
+        if session and session.get("org_id"):
+            target_org = str(session["org_id"])
+        elif not is_public_auth_required():
+            target_org = DEFAULT_ORG_ID
+    except Exception:
+        target_org = None
+
     try:
         response = await call_next(request)
         status_code = response.status_code
@@ -337,7 +375,14 @@ async def self_telemetry_middleware(request: Request, call_next):
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
         return response
     finally:
-        if path not in _SELF_TELEMETRY_SKIP_PATHS and not path.startswith("/_next") and not path.startswith("/api/auth"):
+        if (
+            target_org
+            and status_code != 401
+            and path not in _SELF_TELEMETRY_SKIP_PATHS
+            and not path.startswith("/_next")
+            and not path.startswith("/api/auth")
+            and not path.startswith("/api/demo")
+        ):
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             await asyncio.to_thread(
                 _record_self_telemetry_event,
@@ -345,6 +390,7 @@ async def self_telemetry_middleware(request: Request, call_next):
                 request.method,
                 status_code,
                 elapsed_ms,
+                target_org,
             )
 
 
@@ -353,16 +399,129 @@ def health_check() -> dict[str, str]:
     return {"status": "ok", "service": "margin-radar-backend"}
 
 
+def _fetch_org_name(org_id: str) -> str:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT org_name FROM organizations WHERE org_id = ?",
+            (org_id,),
+        ).fetchone()
+        if row and row["org_name"]:
+            return str(row["org_name"])
+    return "Your Organization"
+
+
 @app.get("/api/auth/status", response_model=AuthStatusResponse)
 def auth_status_endpoint(request: Request) -> AuthStatusResponse:
     _ensure_runtime_ready()
-    required = is_admin_auth_required()
-    if not required:
-        return AuthStatusResponse(auth_required=False, authenticated=True)
+    required = is_public_auth_required()
     token = extract_bearer_or_header(request, "x-admin-token")
+    session = decode_session_token(token) if token else None
+    if session:
+        user_summary = UserSummary(
+            user_id=str(session["user_id"]),
+            email=str(session["email"]),
+            full_name=str(session["full_name"]),
+            org_id=str(session["org_id"]),
+            role=str(session.get("role", "owner")),
+        )
+        return AuthStatusResponse(
+            auth_required=required,
+            authenticated=True,
+            public_signup_enabled=True,
+            user=user_summary,
+            org_name=_fetch_org_name(user_summary.org_id),
+        )
+    if not required:
+        return AuthStatusResponse(
+            auth_required=False,
+            authenticated=True,
+            public_signup_enabled=True,
+            org_name=_fetch_org_name(DEFAULT_ORG_ID),
+        )
     return AuthStatusResponse(
         auth_required=True,
-        authenticated=verify_admin_session_token(token),
+        authenticated=False,
+        public_signup_enabled=True,
+    )
+
+
+@app.post("/api/auth/register", response_model=AuthLoginResponse)
+def auth_register_endpoint(request: Request, req: AuthRegisterRequest) -> AuthLoginResponse:
+    _ensure_runtime_ready()
+    client_ip = request.client.host if request.client else "unknown"
+    AUTH_RATE_LIMITER.check(f"register:{client_ip}")
+
+    clean_email = req.email.strip().lower()
+    if not EMAIL_REGEX.match(clean_email):
+        raise HTTPException(status_code=400, detail="Please enter a valid work email address.")
+    if len(req.password) < 8:
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters.")
+    clean_name = req.full_name.strip()[:80]
+    clean_org = req.org_name.strip()[:80]
+    clean_env = (req.environment or "production").strip()[:40] or "production"
+    if len(clean_name) < 2:
+        raise HTTPException(status_code=400, detail="Full name must be at least 2 characters.")
+    if len(clean_org) < 2:
+        raise HTTPException(status_code=400, detail="Organization name must be at least 2 characters.")
+
+    org_id = f"org_{secrets.token_hex(6)}"
+    user_id = f"usr_{secrets.token_hex(6)}"
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    pw_hash = hash_password(req.password)
+    plaintext_api_key = f"mr_live_{secrets.token_urlsafe(24)}"
+    api_key_hash = hash_secret(plaintext_api_key)
+    api_key_preview = mask_api_key(plaintext_api_key)
+
+    with get_connection() as conn:
+        existing = conn.execute(
+            "SELECT user_id FROM users WHERE lower(email) = ?",
+            (clean_email,),
+        ).fetchone()
+        if existing:
+            raise HTTPException(
+                status_code=409,
+                detail="An account with this email already exists. Please sign in instead.",
+            )
+        conn.execute(
+            """
+            INSERT INTO organizations (
+                org_id, org_name, environment, data_mode,
+                ingest_api_key_hash, ingest_api_key_preview, enforce_ingest_key, created_at
+            ) VALUES (?, ?, ?, 'LIVE_REAL_SOURCES', ?, ?, 1, ?)
+            """,
+            (org_id, clean_org, clean_env, api_key_hash, api_key_preview, now_iso),
+        )
+        conn.execute(
+            """
+            INSERT INTO users (
+                user_id, email, full_name, password_hash, org_id, role, created_at
+            ) VALUES (?, ?, ?, ?, ?, 'owner', ?)
+            """,
+            (user_id, clean_email, clean_name, pw_hash, org_id, now_iso),
+        )
+        ensure_org_connectors(conn, org_id)
+
+    token, exp = issue_user_session_token(
+        user_id=user_id,
+        org_id=org_id,
+        email=clean_email,
+        full_name=clean_name,
+        role="owner",
+    )
+    return AuthLoginResponse(
+        authenticated=True,
+        token=token,
+        expires_at=exp,
+        user=UserSummary(
+            user_id=user_id,
+            email=clean_email,
+            full_name=clean_name,
+            org_id=org_id,
+            role="owner",
+        ),
+        org_id=org_id,
+        org_name=clean_org,
+        plaintext_api_key=plaintext_api_key,
     )
 
 
@@ -371,15 +530,106 @@ def auth_login_endpoint(request: Request, req: AuthLoginRequest) -> AuthLoginRes
     _ensure_runtime_ready()
     client_ip = request.client.host if request.client else "unknown"
     AUTH_RATE_LIMITER.check(f"auth:{client_ip}")
+
+    if req.email is not None or req.password is not None:
+        clean_email = (req.email or "").strip().lower()
+        raw_pw = req.password or ""
+        if not clean_email or not raw_pw:
+            raise HTTPException(status_code=400, detail="Email and password are required.")
+        with get_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT u.user_id, u.email, u.full_name, u.password_hash, u.org_id, u.role, o.org_name
+                FROM users u
+                LEFT JOIN organizations o ON o.org_id = u.org_id
+                WHERE lower(u.email) = ?
+                """,
+                (clean_email,),
+            ).fetchone()
+        if not row or not verify_password(raw_pw, str(row["password_hash"])):
+            raise HTTPException(status_code=401, detail="Invalid email or password.")
+        org_id = str(row["org_id"])
+        org_name = str(row["org_name"] or "Your Organization")
+        token, exp = issue_user_session_token(
+            user_id=str(row["user_id"]),
+            org_id=org_id,
+            email=str(row["email"]),
+            full_name=str(row["full_name"]),
+            role=str(row["role"] or "owner"),
+        )
+        return AuthLoginResponse(
+            authenticated=True,
+            token=token,
+            expires_at=exp,
+            user=UserSummary(
+                user_id=str(row["user_id"]),
+                email=str(row["email"]),
+                full_name=str(row["full_name"]),
+                org_id=org_id,
+                role=str(row["role"] or "owner"),
+            ),
+            org_id=org_id,
+            org_name=org_name,
+        )
+
     expected_hash = get_admin_passcode_hash()
     if not expected_hash:
+        if is_public_auth_required():
+            raise HTTPException(status_code=401, detail="Sign in with your email and password.")
         token, exp = issue_admin_session_token()
-        return AuthLoginResponse(authenticated=True, token=token, expires_at=exp)
-    provided_hash = hash_secret(req.passcode.strip())
+        return AuthLoginResponse(
+            authenticated=True,
+            token=token,
+            expires_at=exp,
+            org_id=DEFAULT_ORG_ID,
+            org_name=_fetch_org_name(DEFAULT_ORG_ID),
+        )
+    provided_hash = hash_secret((req.passcode or "").strip())
     if not hmac.compare_digest(provided_hash, expected_hash):
         raise HTTPException(status_code=401, detail="Invalid workspace admin passcode.")
     token, exp = issue_admin_session_token()
-    return AuthLoginResponse(authenticated=True, token=token, expires_at=exp)
+    return AuthLoginResponse(
+        authenticated=True,
+        token=token,
+        expires_at=exp,
+        org_id=DEFAULT_ORG_ID,
+        org_name=_fetch_org_name(DEFAULT_ORG_ID),
+    )
+
+
+@app.get("/api/demo/preview", response_model=DashboardResponse)
+def demo_preview_endpoint() -> DashboardResponse:
+    _ensure_runtime_ready()
+    if os.environ.get("ALLOW_PUBLIC_DEMO_PREVIEW", "1").strip() == "0":
+        raise HTTPException(status_code=404, detail="Public demo preview is disabled.")
+    demo_org_id = "org_demo_preview"
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    tok = set_current_org_id(demo_org_id)
+    try:
+        with get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO organizations (
+                    org_id, org_name, environment, data_mode,
+                    ingest_api_key_hash, ingest_api_key_preview, enforce_ingest_key, created_at
+                ) VALUES (?, 'Acme Demo Sandbox (Read-Only)', 'demo-sandbox', 'DEMO_SANDBOX', '', '', 1, ?)
+                ON CONFLICT(org_id) DO UPDATE SET
+                    org_name = 'Acme Demo Sandbox (Read-Only)',
+                    environment = 'demo-sandbox',
+                    data_mode = 'DEMO_SANDBOX'
+                """,
+                (demo_org_id, now_iso),
+            )
+            ensure_org_connectors(conn, demo_org_id)
+        if not is_db_seeded():
+            seed_telemetry(include_default_incidents=True)
+            set_data_mode("DEMO_SANDBOX")
+        return build_dashboard_payload(
+            synthesizer_fn=synthesize_remediation,
+            stream_status=_current_stream_status(),
+        )
+    finally:
+        reset_current_org_id(tok)
 
 
 @app.get("/api/overview", response_model=DashboardResponse, dependencies=[Depends(verify_admin_request)])
@@ -654,68 +904,104 @@ def get_org_config_endpoint() -> OrgConfigResponse:
 @app.post("/api/org", response_model=OrgConfigRevealResponse, dependencies=[Depends(verify_admin_request)])
 def update_org_config_endpoint(req: OrgConfigUpdateRequest) -> OrgConfigRevealResponse:
     _ensure_runtime_ready()
+    org_id = get_current_org_id()
     plaintext_generated: Optional[str] = None
     issued_session_token: Optional[str] = None
     with get_connection() as conn:
+        ensure_org_connectors(conn, org_id)
         if req.org_name is not None:
             clean_name = req.org_name.strip()[:80] or "Your Organization"
             conn.execute(
-                "INSERT INTO app_settings (key, value) VALUES ('org_name', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (clean_name,),
+                "UPDATE organizations SET org_name = ? WHERE org_id = ?",
+                (clean_name, org_id),
             )
+            if org_id == DEFAULT_ORG_ID:
+                conn.execute(
+                    "INSERT INTO app_settings (key, value) VALUES ('org_name', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (clean_name,),
+                )
         if req.environment is not None:
             clean_env = req.environment.strip()[:40] or "production"
             conn.execute(
-                "INSERT INTO app_settings (key, value) VALUES ('environment', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (clean_env,),
+                "UPDATE organizations SET environment = ? WHERE org_id = ?",
+                (clean_env, org_id),
             )
+            if org_id == DEFAULT_ORG_ID:
+                conn.execute(
+                    "INSERT INTO app_settings (key, value) VALUES ('environment', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (clean_env,),
+                )
         if req.clear_api_key:
             conn.execute(
-                "INSERT INTO app_settings (key, value) VALUES ('ingest_api_key_hash', '') ON CONFLICT(key) DO UPDATE SET value = ''"
+                "UPDATE organizations SET ingest_api_key_hash = '', ingest_api_key_preview = '', enforce_ingest_key = 0 WHERE org_id = ?",
+                (org_id,),
             )
-            conn.execute(
-                "INSERT INTO app_settings (key, value) VALUES ('ingest_api_key_preview', '') ON CONFLICT(key) DO UPDATE SET value = ''"
-            )
-            conn.execute("DELETE FROM app_settings WHERE key = 'ingest_api_key'")
-            conn.execute(
-                "INSERT INTO app_settings (key, value) VALUES ('enforce_ingest_key', '0') ON CONFLICT(key) DO UPDATE SET value = '0'"
-            )
+            if org_id == DEFAULT_ORG_ID:
+                conn.execute(
+                    "INSERT INTO app_settings (key, value) VALUES ('ingest_api_key_hash', '') ON CONFLICT(key) DO UPDATE SET value = ''"
+                )
+                conn.execute(
+                    "INSERT INTO app_settings (key, value) VALUES ('ingest_api_key_preview', '') ON CONFLICT(key) DO UPDATE SET value = ''"
+                )
+                conn.execute("DELETE FROM app_settings WHERE key = 'ingest_api_key'")
+                conn.execute(
+                    "INSERT INTO app_settings (key, value) VALUES ('enforce_ingest_key', '0') ON CONFLICT(key) DO UPDATE SET value = '0'"
+                )
         elif req.generate_api_key:
             plaintext_generated = f"mr_live_{secrets.token_urlsafe(24)}"
+            hashed_k = hash_secret(plaintext_generated)
+            preview_k = mask_api_key(plaintext_generated)
             conn.execute(
-                "INSERT INTO app_settings (key, value) VALUES ('ingest_api_key_hash', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (hash_secret(plaintext_generated),),
+                "UPDATE organizations SET ingest_api_key_hash = ?, ingest_api_key_preview = ?, enforce_ingest_key = 1 WHERE org_id = ?",
+                (hashed_k, preview_k, org_id),
             )
-            conn.execute(
-                "INSERT INTO app_settings (key, value) VALUES ('ingest_api_key_preview', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (mask_api_key(plaintext_generated),),
-            )
-            conn.execute("DELETE FROM app_settings WHERE key = 'ingest_api_key'")
-            conn.execute(
-                "INSERT INTO app_settings (key, value) VALUES ('enforce_ingest_key', '1') ON CONFLICT(key) DO UPDATE SET value = '1'"
-            )
+            if org_id == DEFAULT_ORG_ID:
+                conn.execute(
+                    "INSERT INTO app_settings (key, value) VALUES ('ingest_api_key_hash', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (hashed_k,),
+                )
+                conn.execute(
+                    "INSERT INTO app_settings (key, value) VALUES ('ingest_api_key_preview', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (preview_k,),
+                )
+                conn.execute("DELETE FROM app_settings WHERE key = 'ingest_api_key'")
+                conn.execute(
+                    "INSERT INTO app_settings (key, value) VALUES ('enforce_ingest_key', '1') ON CONFLICT(key) DO UPDATE SET value = '1'"
+                )
         elif req.ingest_api_key is not None:
             trimmed = req.ingest_api_key.strip()
             plaintext_generated = trimmed or None
+            hashed_k = hash_secret(trimmed) if trimmed else ""
+            preview_k = mask_api_key(trimmed) if trimmed else ""
             conn.execute(
-                "INSERT INTO app_settings (key, value) VALUES ('ingest_api_key_hash', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (hash_secret(trimmed) if trimmed else "",),
+                "UPDATE organizations SET ingest_api_key_hash = ?, ingest_api_key_preview = ? WHERE org_id = ?",
+                (hashed_k, preview_k, org_id),
             )
-            conn.execute(
-                "INSERT INTO app_settings (key, value) VALUES ('ingest_api_key_preview', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (mask_api_key(trimmed) if trimmed else "",),
-            )
-            conn.execute("DELETE FROM app_settings WHERE key = 'ingest_api_key'")
+            if org_id == DEFAULT_ORG_ID:
+                conn.execute(
+                    "INSERT INTO app_settings (key, value) VALUES ('ingest_api_key_hash', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (hashed_k,),
+                )
+                conn.execute(
+                    "INSERT INTO app_settings (key, value) VALUES ('ingest_api_key_preview', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (preview_k,),
+                )
+                conn.execute("DELETE FROM app_settings WHERE key = 'ingest_api_key'")
         if req.enforce_ingest_key is not None and not req.clear_api_key:
             conn.execute(
-                "INSERT INTO app_settings (key, value) VALUES ('enforce_ingest_key', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                ("1" if req.enforce_ingest_key else "0",),
+                "UPDATE organizations SET enforce_ingest_key = ? WHERE org_id = ?",
+                (1 if req.enforce_ingest_key else 0, org_id),
             )
-        if req.disable_admin_auth:
+            if org_id == DEFAULT_ORG_ID:
+                conn.execute(
+                    "INSERT INTO app_settings (key, value) VALUES ('enforce_ingest_key', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    ("1" if req.enforce_ingest_key else "0",),
+                )
+        if req.disable_admin_auth and org_id == DEFAULT_ORG_ID:
             conn.execute(
                 "INSERT INTO app_settings (key, value) VALUES ('admin_passcode_hash', '') ON CONFLICT(key) DO UPDATE SET value = ''"
             )
-        elif req.admin_passcode is not None:
+        elif req.admin_passcode is not None and org_id == DEFAULT_ORG_ID:
             clean_pass = req.admin_passcode.strip()
             if len(clean_pass) < 8:
                 raise HTTPException(
@@ -726,7 +1012,7 @@ def update_org_config_endpoint(req: OrgConfigUpdateRequest) -> OrgConfigRevealRe
                 "INSERT INTO app_settings (key, value) VALUES ('admin_passcode_hash', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (hash_secret(clean_pass),),
             )
-    if req.admin_passcode is not None and not req.disable_admin_auth:
+    if req.admin_passcode is not None and not req.disable_admin_auth and org_id == DEFAULT_ORG_ID:
         issued_session_token, _ = issue_admin_session_token()
     cfg = load_org_config()
     return OrgConfigRevealResponse(
@@ -950,6 +1236,7 @@ def github_status_endpoint() -> GitHubStatusResponse:
 @app.post("/api/webhooks/github", response_model=GitHubWebhookResponse)
 async def github_push_webhook(
     request: Request,
+    org_id: str = DEFAULT_ORG_ID,
     x_hub_signature_256: Optional[str] = Header(default=None),
     x_github_event: Optional[str] = Header(default="push"),
 ) -> GitHubWebhookResponse:
@@ -973,20 +1260,27 @@ async def github_push_webhook(
             triggered_incidents=[],
         )
 
-    repo, commits = await process_github_push_webhook(payload)
-    clear_synthesis_cache()
-    dashboard = build_dashboard_payload(
-        synthesizer_fn=synthesize_remediation,
-        stream_status=_current_stream_status(),
-    )
-    gh_incidents = [inc for inc in dashboard.incidents if inc.data_source == "REAL_GITHUB"]
-    return GitHubWebhookResponse(
-        status="processed",
-        repo=repo,
-        commits_processed=len(commits),
-        flagged_commits_count=sum(1 for c in commits if c.findings),
-        triggered_incidents=gh_incidents,
-    )
+    clean_org = (org_id or DEFAULT_ORG_ID).strip() or DEFAULT_ORG_ID
+    tok = set_current_org_id(clean_org)
+    try:
+        with get_connection() as conn:
+            ensure_org_connectors(conn, clean_org)
+        repo, commits = await process_github_push_webhook(payload)
+        clear_synthesis_cache()
+        dashboard = build_dashboard_payload(
+            synthesizer_fn=synthesize_remediation,
+            stream_status=_current_stream_status(),
+        )
+        gh_incidents = [inc for inc in dashboard.incidents if inc.data_source == "REAL_GITHUB"]
+        return GitHubWebhookResponse(
+            status="processed",
+            repo=repo,
+            commits_processed=len(commits),
+            flagged_commits_count=sum(1 for c in commits if c.findings),
+            triggered_incidents=gh_incidents,
+        )
+    finally:
+        reset_current_org_id(tok)
 
 
 @app.post("/api/connectors/github/sync", response_model=GitHubSyncResponse, dependencies=[Depends(verify_admin_request)])
@@ -1063,17 +1357,18 @@ def update_incident_action(incident_id: str, req: ActionUpdateRequest) -> Action
         else (target.total_exposure_usd * 0.75 if req.status == "mitigated" else 0.0)
     )
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    org_id = get_current_org_id()
     with get_connection() as conn:
         conn.execute(
             """
-            INSERT INTO incident_actions (incident_id, status, remediated_usd, updated_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(incident_id) DO UPDATE SET
+            INSERT INTO incident_actions (org_id, incident_id, status, remediated_usd, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(org_id, incident_id) DO UPDATE SET
                 status = excluded.status,
                 remediated_usd = excluded.remediated_usd,
                 updated_at = excluded.updated_at
             """,
-            (incident_id, req.status, round(remediated_usd, 2), now_iso),
+            (org_id, incident_id, req.status, round(remediated_usd, 2), now_iso),
         )
 
     updated_dashboard = build_dashboard_payload(

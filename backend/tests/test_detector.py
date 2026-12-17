@@ -591,11 +591,13 @@ def test_multi_org_onboarding_isolation_cold_start_and_api_key_auth(temp_db: str
     # 3. Unauthenticated batch ingest request must raise 401 once API key is enforced
     unauth_req = Request({"type": "http", "headers": []})
     with pytest.raises(HTTPException) as exc_info:
-        verify_ingest_api_key(unauth_req)
+        next(verify_ingest_api_key(unauth_req))
     assert exc_info.value.status_code == 401
 
     auth_req = Request({"type": "http", "headers": [(b"x-api-key", api_key.encode("utf-8"))]})
-    verify_ingest_api_key(auth_req)
+    gen = verify_ingest_api_key(auth_req)
+    next(gen)
+    gen.close()
 
     # 4. Batch ingest immediately triggers cold-start incident detection for custom org/service/tenant
     auth_body = ingest_batch_telemetry(
@@ -668,7 +670,7 @@ def test_admin_passcode_auth_ssrf_and_rate_limiter(temp_db: str) -> None:
     assert status_anon.auth_required is True
     assert status_anon.authenticated is False
     with pytest.raises(HTTPException) as auth_exc:
-        verify_admin_request(anon_req)
+        next(verify_admin_request(anon_req))
     assert auth_exc.value.status_code == 401
 
     # 3. Bad passcode fails; valid passcode issues verifiable session token
@@ -681,7 +683,9 @@ def test_admin_passcode_auth_ssrf_and_rate_limiter(temp_db: str) -> None:
     authed_req = Request(
         {"type": "http", "headers": [(b"x-admin-token", login_res.token.encode("utf-8"))]}
     )
-    verify_admin_request(authed_req)
+    gen = verify_admin_request(authed_req)
+    next(gen)
+    gen.close()
     assert auth_status_endpoint(authed_req).authenticated is True
 
     # 4. SSRF blocks private RFC-1918, loopback, link-local, and .internal hosts
@@ -703,3 +707,154 @@ def test_admin_passcode_auth_ssrf_and_rate_limiter(temp_db: str) -> None:
     with pytest.raises(HTTPException) as rl_exc:
         limiter.check("ip1")
     assert rl_exc.value.status_code == 429
+
+
+def test_public_multi_org_signup_login_and_isolation(temp_db: str) -> None:
+    from contextlib import contextmanager
+    from fastapi import HTTPException
+    from starlette.requests import Request
+    from app.database import get_connection, get_current_org_id
+    from app.main import (
+        auth_login_endpoint,
+        auth_register_endpoint,
+        auth_status_endpoint,
+        demo_preview_endpoint,
+        ingest_batch_telemetry,
+    )
+    from app.schemas import (
+        ApiRequestLogItem,
+        AuthLoginRequest,
+        AuthRegisterRequest,
+        BatchIngestRequest,
+        InfraMetricItem,
+    )
+    from app.security import verify_admin_request, verify_ingest_api_key
+
+    req_a = Request({"type": "http", "headers": [], "client": ("10.1.0.1", 5000)})
+    req_b = Request({"type": "http", "headers": [], "client": ("10.1.0.2", 5001)})
+
+    # 1. Fail closed when unauthenticated in public mode
+    assert auth_status_endpoint(req_a).auth_required is True
+    assert auth_status_endpoint(req_a).authenticated is False
+    with pytest.raises(HTTPException) as exc_401:
+        next(verify_admin_request(req_a))
+    assert exc_401.value.status_code == 401
+
+    # 2. Register two independent customer organizations
+    reg_a = auth_register_endpoint(
+        req_a,
+        AuthRegisterRequest(
+            email="alice@alphacloud.io",
+            password="AlphaSecure#2026",
+            full_name="Alice Chen",
+            org_name="Alpha Cloud",
+            environment="production",
+        ),
+    )
+    reg_b = auth_register_endpoint(
+        req_b,
+        AuthRegisterRequest(
+            email="bob@betafinops.io",
+            password="BetaSecure#2026",
+            full_name="Bob Patel",
+            org_name="Beta FinOps",
+            environment="staging",
+        ),
+    )
+    assert reg_a.authenticated and reg_a.token.startswith("mrs2.")
+    assert reg_a.org_id and reg_a.org_id != reg_b.org_id
+    assert reg_a.plaintext_api_key and reg_a.plaintext_api_key.startswith("mr_live_")
+
+    # Duplicate email returns 409 Conflict; wrong password returns 401
+    with pytest.raises(HTTPException) as dup_exc:
+        auth_register_endpoint(
+            req_a,
+            AuthRegisterRequest(
+                email="ALICE@alphacloud.io",
+                password="AnotherPassword123",
+                full_name="Alice 2",
+                org_name="Alpha Dup",
+            ),
+        )
+    assert dup_exc.value.status_code == 409
+
+    with pytest.raises(HTTPException) as bad_pw:
+        auth_login_endpoint(
+            req_a, AuthLoginRequest(email="alice@alphacloud.io", password="WrongPassword!")
+        )
+    assert bad_pw.value.status_code == 401
+
+    login_a = auth_login_endpoint(
+        req_a, AuthLoginRequest(email="alice@alphacloud.io", password="AlphaSecure#2026")
+    )
+    assert login_a.org_id == reg_a.org_id
+    assert login_a.user is not None and login_a.user.email == "alice@alphacloud.io"
+
+    # Verify salted PBKDF2 hash stored in SQLite (never plaintext)
+    with get_connection(temp_db) as conn:
+        user_row = conn.execute(
+            "SELECT password_hash FROM users WHERE lower(email) = ?",
+            ("alice@alphacloud.io",),
+        ).fetchone()
+        assert user_row is not None
+        assert str(user_row["password_hash"]).startswith("pbkdf2_sha256$310000$")
+        assert "AlphaSecure#2026" not in str(user_row["password_hash"])
+
+    # 3. Verify API-key ingestion routes telemetry strictly to Org A, leaving Org B completely isolated
+    ingest_req_a = Request(
+        {
+            "type": "http",
+            "headers": [(b"x-api-key", reg_a.plaintext_api_key.encode("utf-8"))],
+        }
+    )
+    with contextmanager(verify_ingest_api_key)(ingest_req_a):
+        assert get_current_org_id() == reg_a.org_id
+        ingest_batch_telemetry(
+            BatchIngestRequest(
+                api_logs=[
+                    ApiRequestLogItem(
+                        tenant_id="ten_alpha_1",
+                        tenant_name="Alpha Bank",
+                        arr_usd=500000.0,
+                        endpoint="/api/v1/ledger",
+                        status_code=504,
+                        latency_ms=3200.0,
+                        sql_query="SELECT * FROM ledger WHERE payload::text ILIKE '%x%'",
+                        rows_scanned=3000000,
+                        service="alpha-rds",
+                    )
+                ],
+                infra_metrics=[
+                    InfraMetricItem(service="alpha-rds", hourly_cost_usd=180.0, cpu_pct=94.0)
+                ],
+            )
+        )
+
+    authed_a = Request({"type": "http", "headers": [(b"x-admin-token", login_a.token.encode("utf-8"))]})
+    authed_b = Request({"type": "http", "headers": [(b"x-admin-token", reg_b.token.encode("utf-8"))]})
+
+    status_a = auth_status_endpoint(authed_a)
+    assert status_a.authenticated is True
+    assert status_a.org_name == "Alpha Cloud"
+    assert status_a.user is not None and status_a.user.org_id == reg_a.org_id
+
+    with contextmanager(verify_admin_request)(authed_a):
+        dash_a = get_overview()
+        assert dash_a.org_config.org_name == "Alpha Cloud"
+        assert any(s.service_name == "alpha-rds" for s in dash_a.services)
+        assert len(dash_a.incidents) >= 1
+
+    with contextmanager(verify_admin_request)(authed_b):
+        dash_b = get_overview()
+        assert dash_b.org_config.org_name == "Beta FinOps"
+        assert dash_b.services == []
+        assert dash_b.tenants == []
+        assert dash_b.incidents == []
+
+    # 4. Isolated Demo Preview works without disturbing Org A or Org B
+    preview_dash = demo_preview_endpoint()
+    assert preview_dash.data_mode == "DEMO_SANDBOX"
+    assert len(preview_dash.incidents) == 3
+
+    with contextmanager(verify_admin_request)(authed_b):
+        assert get_overview().incidents == []

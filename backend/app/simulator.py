@@ -10,7 +10,7 @@ from typing import Optional
 
 import numpy as np
 
-from .database import clear_all_data, get_connection, init_db
+from .database import DEFAULT_ORG_ID, clear_all_data, ensure_org_connectors, get_connection, get_current_org_id, init_db
 from .schemas import IngestPayload, ScenarioType
 
 SERVICES = [
@@ -118,10 +118,14 @@ def _diurnal_factor(dt: datetime) -> float:
     return wave * weekday_mult
 
 
-def is_db_seeded(db_path: str | None = None) -> bool:
+def is_db_seeded(db_path: str | None = None, org_id: str | None = None) -> bool:
     init_db(db_path)
+    target_org = org_id or get_current_org_id()
     with get_connection(db_path) as conn:
-        row = conn.execute("SELECT MAX(timestamp) AS max_ts, COUNT(*) AS cnt FROM cloud_telemetry").fetchone()
+        row = conn.execute(
+            "SELECT MAX(timestamp) AS max_ts, COUNT(*) AS cnt FROM cloud_telemetry WHERE org_id = ?",
+            (target_org,),
+        ).fetchone()
         if not row or int(row["cnt"]) == 0 or not row["max_ts"]:
             return False
         # Guard against stale future-drifted DBs from earlier versions
@@ -138,9 +142,11 @@ def seed_telemetry(
     hours: int = 336,
     include_default_incidents: bool = False,
     seed: int = 42,
+    org_id: str | None = None,
 ) -> None:
     init_db(db_path)
-    clear_all_data(db_path)
+    target_org = org_id or get_current_org_id()
+    clear_all_data(db_path, org_id=target_org)
 
     rng = np.random.default_rng(seed)
     anchor = (end_time or datetime.now(timezone.utc)).replace(
@@ -362,46 +368,48 @@ def seed_telemetry(
         )
 
     with get_connection(db_path) as conn:
+        ensure_org_connectors(conn, target_org)
         conn.executemany(
             """
             INSERT INTO cloud_telemetry (
-                timestamp, service_name, resource_id, cost_usd, cpu_pct, query_count, avg_latency_ms, is_injected
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                org_id, timestamp, service_name, resource_id, cost_usd, cpu_pct, query_count, avg_latency_ms, is_injected
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            cloud_rows,
+            [(target_org, *row) for row in cloud_rows],
         )
         conn.executemany(
             """
             INSERT INTO tenant_telemetry (
-                timestamp, tenant_id, tenant_name, arr_usd, tier, api_requests,
+                org_id, timestamp, tenant_id, tenant_name, arr_usd, tier, api_requests,
                 error_rate_pct, p95_latency_ms, active_seats, licensed_seats, is_injected
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            tenant_rows,
+            [(target_org, *row) for row in tenant_rows],
         )
         conn.executemany(
             """
             INSERT INTO deployments (
-                commit_sha, timestamp, author, repo, service_name, pr_title,
+                org_id, commit_sha, timestamp, author, repo, service_name, pr_title,
                 diff_summary, changed_files, code_snippet
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            deploy_rows,
+            [(target_org, *row) for row in deploy_rows],
         )
         conn.executemany(
             """
             INSERT INTO sql_api_logs (
-                log_id, timestamp, service_name, tenant_id, tenant_name,
+                org_id, log_id, timestamp, service_name, tenant_id, tenant_name,
                 query_fingerprint, execution_time_ms, rows_scanned, error_code, endpoint, stack_hint
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            log_rows,
+            [(target_org, f"{target_org}_{row[0]}", *row[1:]) for row in log_rows],
         )
 
         if include_default_incidents:
             seed_events = [
                 (
-                    "evt_seed_01",
+                    target_org,
+                    f"evt_seed_{target_org}_01",
                     _iso(anchor - timedelta(seconds=18)),
                     "stream_worker",
                     "aws-eks-workers",
@@ -415,7 +423,8 @@ def seed_telemetry(
                     None,
                 ),
                 (
-                    "evt_seed_02",
+                    target_org,
+                    f"evt_seed_{target_org}_02",
                     _iso(anchor - timedelta(seconds=15)),
                     "stream_worker",
                     "aws-s3-egress",
@@ -429,7 +438,8 @@ def seed_telemetry(
                     None,
                 ),
                 (
-                    "evt_seed_03",
+                    target_org,
+                    f"evt_seed_{target_org}_03",
                     _iso(anchor - timedelta(seconds=12)),
                     "stream_worker",
                     "ai-inference-gpu",
@@ -443,7 +453,8 @@ def seed_telemetry(
                     None,
                 ),
                 (
-                    "evt_seed_04",
+                    target_org,
+                    f"evt_seed_{target_org}_04",
                     _iso(anchor - timedelta(seconds=9)),
                     "stream_worker",
                     "aws-eks-workers",
@@ -457,7 +468,8 @@ def seed_telemetry(
                     None,
                 ),
                 (
-                    "evt_seed_05",
+                    target_org,
+                    f"evt_seed_{target_org}_05",
                     _iso(anchor - timedelta(seconds=6)),
                     "stream_worker",
                     "aws-rds-prod",
@@ -474,9 +486,9 @@ def seed_telemetry(
             conn.executemany(
                 """
                 INSERT INTO stream_events (
-                    event_id, timestamp, source, service, tenant_id, tenant_name,
+                    org_id, event_id, timestamp, source, service, tenant_id, tenant_name,
                     hourly_cost_usd, latency_ms, status_code, sql_query, z_score, triggered_incident_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 seed_events,
             )
@@ -494,11 +506,19 @@ def inject_live_scenario(
     Returns (injected_timestamp_iso, descriptive_message).
     """
     init_db(db_path)
+    target_org = get_current_org_id()
     with get_connection(db_path) as conn:
-        row = conn.execute("SELECT MAX(timestamp) AS max_ts FROM cloud_telemetry").fetchone()
+        ensure_org_connectors(conn, target_org)
+        row = conn.execute(
+            "SELECT MAX(timestamp) AS max_ts FROM cloud_telemetry WHERE org_id = ?",
+            (target_org,),
+        ).fetchone()
         if not row or not row["max_ts"]:
             seed_telemetry(db_path=db_path)
-            row = conn.execute("SELECT MAX(timestamp) AS max_ts FROM cloud_telemetry").fetchone()
+            row = conn.execute(
+                "SELECT MAX(timestamp) AS max_ts FROM cloud_telemetry WHERE org_id = ?",
+                (target_org,),
+            ).fetchone()
 
         latest_ts = datetime.fromisoformat(row["max_ts"].replace("Z", "+00:00"))
         window_timestamps = [
@@ -522,9 +542,9 @@ def inject_live_scenario(
                         cpu_pct = MIN(99.2, ROUND(cpu_pct + 48.0, 1)),
                         avg_latency_ms = ROUND(avg_latency_ms * 11.0, 1),
                         is_injected = 1
-                    WHERE timestamp = ? AND service_name = ?
+                    WHERE org_id = ? AND timestamp = ? AND service_name = ?
                     """,
-                    (115.0 * severity_multiplier, ts_str, svc),
+                    (115.0 * severity_multiplier, target_org, ts_str, svc),
                 )
                 conn.execute(
                     """
@@ -532,19 +552,20 @@ def inject_live_scenario(
                     SET error_rate_pct = ROUND(error_rate_pct + ?, 2),
                         p95_latency_ms = ROUND(p95_latency_ms + ?, 1),
                         is_injected = 1
-                    WHERE timestamp = ? AND tenant_id = ?
+                    WHERE org_id = ? AND timestamp = ? AND tenant_id = ?
                     """,
-                    (6.8 * severity_multiplier, 3100.0 * severity_multiplier, ts_str, tenant["tenant_id"]),
+                    (6.8 * severity_multiplier, 3100.0 * severity_multiplier, target_org, ts_str, tenant["tenant_id"]),
                 )
 
             conn.execute(
                 """
                 INSERT OR REPLACE INTO deployments (
-                    commit_sha, timestamp, author, repo, service_name, pr_title,
+                    org_id, commit_sha, timestamp, author, repo, service_name, pr_title,
                     diff_summary, changed_files, code_snippet
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    target_org,
                     f"sql{short_id[:4]}",
                     deploy_ts,
                     "d.vance",
@@ -563,11 +584,12 @@ def inject_live_scenario(
             conn.execute(
                 """
                 INSERT OR REPLACE INTO sql_api_logs (
-                    log_id, timestamp, service_name, tenant_id, tenant_name,
+                    org_id, log_id, timestamp, service_name, tenant_id, tenant_name,
                     query_fingerprint, execution_time_ms, rows_scanned, error_code, endpoint, stack_hint
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    target_org,
                     f"log_{short_id}",
                     log_ts,
                     svc,
@@ -593,19 +615,20 @@ def inject_live_scenario(
                         cpu_pct = MIN(99.5, ROUND(cpu_pct + 52.0, 1)),
                         query_count = query_count * 4,
                         is_injected = 1
-                    WHERE timestamp = ? AND service_name = ?
+                    WHERE org_id = ? AND timestamp = ? AND service_name = ?
                     """,
-                    (96.0 * severity_multiplier, ts_str, svc),
+                    (96.0 * severity_multiplier, target_org, ts_str, svc),
                 )
 
             conn.execute(
                 """
                 INSERT OR REPLACE INTO deployments (
-                    commit_sha, timestamp, author, repo, service_name, pr_title,
+                    org_id, commit_sha, timestamp, author, repo, service_name, pr_title,
                     diff_summary, changed_files, code_snippet
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    target_org,
                     f"eks{short_id[:4]}",
                     deploy_ts,
                     "l.martinez",
@@ -625,11 +648,12 @@ def inject_live_scenario(
             conn.execute(
                 """
                 INSERT OR REPLACE INTO sql_api_logs (
-                    log_id, timestamp, service_name, tenant_id, tenant_name,
+                    org_id, log_id, timestamp, service_name, tenant_id, tenant_name,
                     query_fingerprint, execution_time_ms, rows_scanned, error_code, endpoint, stack_hint
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    target_org,
                     f"log_{short_id}",
                     log_ts,
                     svc,
@@ -654,19 +678,20 @@ def inject_live_scenario(
                     SET cost_usd = ROUND(cost_usd + ?, 2),
                         query_count = query_count * 7,
                         is_injected = 1
-                    WHERE timestamp = ? AND service_name = ?
+                    WHERE org_id = ? AND timestamp = ? AND service_name = ?
                     """,
-                    (68.0 * severity_multiplier, ts_str, svc),
+                    (68.0 * severity_multiplier, target_org, ts_str, svc),
                 )
 
             conn.execute(
                 """
                 INSERT OR REPLACE INTO deployments (
-                    commit_sha, timestamp, author, repo, service_name, pr_title,
+                    org_id, commit_sha, timestamp, author, repo, service_name, pr_title,
                     diff_summary, changed_files, code_snippet
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    target_org,
                     f"s3e{short_id[:4]}",
                     deploy_ts,
                     "n.okafor",
@@ -685,11 +710,12 @@ def inject_live_scenario(
             conn.execute(
                 """
                 INSERT OR REPLACE INTO sql_api_logs (
-                    log_id, timestamp, service_name, tenant_id, tenant_name,
+                    org_id, log_id, timestamp, service_name, tenant_id, tenant_name,
                     query_fingerprint, execution_time_ms, rows_scanned, error_code, endpoint, stack_hint
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    target_org,
                     f"log_{short_id}",
                     log_ts,
                     svc,
@@ -716,19 +742,20 @@ def inject_live_scenario(
                         api_requests = CAST(api_requests * 0.42 AS INTEGER),
                         active_seats = CAST(active_seats * 0.48 AS INTEGER),
                         is_injected = 1
-                    WHERE timestamp = ? AND tenant_id = ?
+                    WHERE org_id = ? AND timestamp = ? AND tenant_id = ?
                     """,
-                    (9.5 * severity_multiplier, 2150.0 * severity_multiplier, ts_str, tenant["tenant_id"]),
+                    (9.5 * severity_multiplier, 2150.0 * severity_multiplier, target_org, ts_str, tenant["tenant_id"]),
                 )
 
             conn.execute(
                 """
                 INSERT OR REPLACE INTO deployments (
-                    commit_sha, timestamp, author, repo, service_name, pr_title,
+                    org_id, commit_sha, timestamp, author, repo, service_name, pr_title,
                     diff_summary, changed_files, code_snippet
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    target_org,
                     f"whk{short_id[:4]}",
                     deploy_ts,
                     "t.nguyen",
@@ -746,11 +773,12 @@ def inject_live_scenario(
             conn.execute(
                 """
                 INSERT OR REPLACE INTO sql_api_logs (
-                    log_id, timestamp, service_name, tenant_id, tenant_name,
+                    org_id, log_id, timestamp, service_name, tenant_id, tenant_name,
                     query_fingerprint, execution_time_ms, rows_scanned, error_code, endpoint, stack_hint
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    target_org,
                     f"log_{short_id}",
                     log_ts,
                     svc,
@@ -777,11 +805,18 @@ def emit_live_tick(db_path: str | None = None, tick_index: int = 0) -> dict:
     active unresolved incidents), and appends a live stream_events entry.
     """
     init_db(db_path)
+    target_org = get_current_org_id()
     with get_connection(db_path) as conn:
-        row = conn.execute("SELECT MAX(timestamp) AS max_ts FROM cloud_telemetry").fetchone()
+        row = conn.execute(
+            "SELECT MAX(timestamp) AS max_ts FROM cloud_telemetry WHERE org_id = ?",
+            (target_org,),
+        ).fetchone()
         if not row or not row["max_ts"]:
-            seed_telemetry(db_path=db_path)
-            row = conn.execute("SELECT MAX(timestamp) AS max_ts FROM cloud_telemetry").fetchone()
+            seed_telemetry(db_path=db_path, org_id=target_org)
+            row = conn.execute(
+                "SELECT MAX(timestamp) AS max_ts FROM cloud_telemetry WHERE org_id = ?",
+                (target_org,),
+            ).fetchone()
 
         latest_ts_str = str(row["max_ts"])
         latest_ts = datetime.fromisoformat(latest_ts_str.replace("Z", "+00:00"))
@@ -794,31 +829,33 @@ def emit_live_tick(db_path: str | None = None, tick_index: int = 0) -> dict:
             conn.execute(
                 """
                 INSERT INTO cloud_telemetry (
-                    timestamp, service_name, resource_id, cost_usd, cpu_pct, query_count, avg_latency_ms, is_injected
+                    org_id, timestamp, service_name, resource_id, cost_usd, cpu_pct, query_count, avg_latency_ms, is_injected
                 )
-                SELECT ?, service_name, resource_id, cost_usd, cpu_pct, query_count, avg_latency_ms, is_injected
-                FROM cloud_telemetry WHERE timestamp = ?
+                SELECT org_id, ?, service_name, resource_id, cost_usd, cpu_pct, query_count, avg_latency_ms, is_injected
+                FROM cloud_telemetry WHERE org_id = ? AND timestamp = ?
                 """,
-                (target_ts_str, latest_ts_str),
+                (target_ts_str, target_org, latest_ts_str),
             )
             conn.execute(
                 """
                 INSERT INTO tenant_telemetry (
-                    timestamp, tenant_id, tenant_name, arr_usd, tier, api_requests,
+                    org_id, timestamp, tenant_id, tenant_name, arr_usd, tier, api_requests,
                     error_rate_pct, p95_latency_ms, active_seats, licensed_seats, is_injected
                 )
-                SELECT ?, tenant_id, tenant_name, arr_usd, tier, api_requests,
+                SELECT org_id, ?, tenant_id, tenant_name, arr_usd, tier, api_requests,
                        error_rate_pct, p95_latency_ms, active_seats, licensed_seats, is_injected
-                FROM tenant_telemetry WHERE timestamp = ?
+                FROM tenant_telemetry WHERE org_id = ? AND timestamp = ?
                 """,
-                (target_ts_str, latest_ts_str),
+                (target_ts_str, target_org, latest_ts_str),
             )
 
         cloud_rows = conn.execute(
-            "SELECT * FROM cloud_telemetry WHERE timestamp = ?", (target_ts_str,)
+            "SELECT * FROM cloud_telemetry WHERE org_id = ? AND timestamp = ?",
+            (target_org, target_ts_str),
         ).fetchall()
         ten_rows = conn.execute(
-            "SELECT * FROM tenant_telemetry WHERE timestamp = ?", (target_ts_str,)
+            "SELECT * FROM tenant_telemetry WHERE org_id = ? AND timestamp = ?",
+            (target_org, target_ts_str),
         ).fetchall()
 
         updated_cloud: list[tuple] = []
@@ -883,12 +920,13 @@ def emit_live_tick(db_path: str | None = None, tick_index: int = 0) -> dict:
         conn.execute(
             """
             INSERT INTO stream_events (
-                event_id, timestamp, source, service, tenant_id, tenant_name,
+                event_id, org_id, timestamp, source, service, tenant_id, tenant_name,
                 hourly_cost_usd, latency_ms, status_code, sql_query, z_score, triggered_incident_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 evt_id,
+                target_org,
                 now_str,
                 "stream_worker",
                 picked_cloud[0],
@@ -904,10 +942,11 @@ def emit_live_tick(db_path: str | None = None, tick_index: int = 0) -> dict:
         )
         conn.execute(
             """
-            DELETE FROM stream_events WHERE event_id NOT IN (
-                SELECT event_id FROM stream_events ORDER BY timestamp DESC LIMIT 120
+            DELETE FROM stream_events WHERE org_id = ? AND event_id NOT IN (
+                SELECT event_id FROM stream_events WHERE org_id = ? ORDER BY timestamp DESC LIMIT 120
             )
-            """
+            """,
+            (target_org, target_org),
         )
 
     return {"event_id": evt_id, "timestamp": now_str, "telemetry_ts": target_ts_str}
@@ -923,8 +962,13 @@ def ingest_external_telemetry(
     and stream_events. Returns (event_id, wall_ts, telemetry_ts).
     """
     init_db(db_path)
+    target_org = get_current_org_id()
     with get_connection(db_path) as conn:
-        row = conn.execute("SELECT MAX(timestamp) AS max_ts FROM cloud_telemetry").fetchone()
+        ensure_org_connectors(conn, target_org)
+        row = conn.execute(
+            "SELECT MAX(timestamp) AS max_ts FROM cloud_telemetry WHERE org_id = ?",
+            (target_org,),
+        ).fetchone()
         if row and row["max_ts"]:
             latest_ts_str = str(row["max_ts"])
             latest_ts = datetime.fromisoformat(latest_ts_str.replace("Z", "+00:00"))
@@ -982,8 +1026,8 @@ def ingest_external_telemetry(
         ]
         for ts_str in window_ts:
             existing_cloud = conn.execute(
-                "SELECT id FROM cloud_telemetry WHERE timestamp = ? AND service_name = ?",
-                (ts_str, target_service),
+                "SELECT id FROM cloud_telemetry WHERE org_id = ? AND timestamp = ? AND service_name = ?",
+                (target_org, ts_str, target_service),
             ).fetchone()
             if existing_cloud:
                 conn.execute(
@@ -998,11 +1042,11 @@ def ingest_external_telemetry(
                 conn.execute(
                     """
                     INSERT INTO cloud_telemetry (
-                        timestamp, service_name, resource_id, cost_usd, cpu_pct,
+                        org_id, timestamp, service_name, resource_id, cost_usd, cpu_pct,
                         query_count, avg_latency_ms, is_injected, data_source
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (ts_str, target_service, res_id, round(target_cost, 2), round(cpu, 1), queries, round(lat, 1), cloud_inj, src_badge),
+                    (target_org, ts_str, target_service, res_id, round(target_cost, 2), round(cpu, 1), queries, round(lat, 1), cloud_inj, src_badge),
                 )
 
             if target_tenant:
@@ -1016,8 +1060,8 @@ def ingest_external_telemetry(
                 seats = int(target_tenant["base_active_seats"] * (0.52 if payload.status_code >= 400 else 1.0))
                 ten_inj = 1 if (payload.status_code >= 400 or payload.latency_ms >= 800) else 0
                 existing_ten = conn.execute(
-                    "SELECT id FROM tenant_telemetry WHERE timestamp = ? AND tenant_id = ?",
-                    (ts_str, target_tenant["tenant_id"]),
+                    "SELECT id FROM tenant_telemetry WHERE org_id = ? AND timestamp = ? AND tenant_id = ?",
+                    (target_org, ts_str, target_tenant["tenant_id"]),
                 ).fetchone()
                 if existing_ten:
                     conn.execute(
@@ -1043,11 +1087,12 @@ def ingest_external_telemetry(
                     conn.execute(
                         """
                         INSERT INTO tenant_telemetry (
-                            timestamp, tenant_id, tenant_name, arr_usd, tier, api_requests,
+                            org_id, timestamp, tenant_id, tenant_name, arr_usd, tier, api_requests,
                             error_rate_pct, p95_latency_ms, active_seats, licensed_seats, is_injected, data_source
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
+                            target_org,
                             ts_str,
                             target_tenant["tenant_id"],
                             target_tenant["tenant_name"],
@@ -1069,15 +1114,16 @@ def ingest_external_telemetry(
             conn.execute(
                 """
                 INSERT OR REPLACE INTO deployments (
-                    commit_sha, timestamp, author, repo, service_name, pr_title,
+                    org_id, commit_sha, timestamp, author, repo, service_name, pr_title,
                     diff_summary, changed_files, code_snippet, data_source
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    target_org,
                     sha,
                     deploy_ts,
                     "webhook-ci",
-                    "acme-saas/core-platform",
+                    "core-platform",
                     target_service,
                     f"ingest({target_service}): live webhook deployment event",
                     "Deployment ingested via /api/v1/ingest webhook pipeline.",
@@ -1096,12 +1142,13 @@ def ingest_external_telemetry(
             conn.execute(
                 """
                 INSERT OR REPLACE INTO sql_api_logs (
-                    log_id, timestamp, service_name, tenant_id, tenant_name,
+                    log_id, org_id, timestamp, service_name, tenant_id, tenant_name,
                     query_fingerprint, execution_time_ms, rows_scanned, error_code, endpoint, stack_hint, data_source
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     f"log_{short_id}",
+                    target_org,
                     _iso(latest_ts - timedelta(minutes=12)),
                     target_service,
                     target_tenant["tenant_id"] if target_tenant else None,
@@ -1119,12 +1166,13 @@ def ingest_external_telemetry(
         conn.execute(
             """
             INSERT INTO stream_events (
-                event_id, timestamp, source, data_source, service, tenant_id, tenant_name,
+                event_id, org_id, timestamp, source, data_source, service, tenant_id, tenant_name,
                 hourly_cost_usd, latency_ms, status_code, sql_query, z_score, triggered_incident_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 event_id,
+                target_org,
                 wall_ts,
                 "webhook_ingest",
                 src_badge,
@@ -1144,9 +1192,9 @@ def ingest_external_telemetry(
             UPDATE connector_status
             SET connected = 1, last_event_at = ?, events_count = events_count + 1,
                 details = 'Live webhook telemetry active'
-            WHERE connector_id = ?
+            WHERE org_id = ? AND connector_id = ?
             """,
-            (wall_ts, "postgres" if payload.sql_query else "api_stream"),
+            (wall_ts, target_org, "postgres" if payload.sql_query else "api_stream"),
         )
 
     return event_id, wall_ts, latest_ts_str

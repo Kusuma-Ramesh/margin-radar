@@ -193,7 +193,11 @@ export default function IntegrationsPage() {
   const dataMode = data?.data_mode ?? "LIVE_REAL_SOURCES";
   const connectors = data?.connectors ?? [];
   const apiConnector = connectors.find((c) => c.connector_id === "api_stream");
-  const webhookUrl = `${origin}/api/webhooks/github`;
+  const orgQuerySuffix =
+    orgConfig?.org_id && orgConfig.org_id !== "org_default"
+      ? `?org_id=${encodeURIComponent(orgConfig.org_id)}`
+      : "";
+  const webhookUrl = `${origin}/api/webhooks/github${orgQuerySuffix}`;
   const sdkSnippet = buildSdkSnippet(origin, sdkTab, revealedKey || "");
 
   const ghCountdown = secondsUntil(ghStatus?.next_poll_at ?? null);
