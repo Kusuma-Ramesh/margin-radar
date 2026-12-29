@@ -42,8 +42,10 @@ from .database import (
     ensure_org_connectors,
     get_connection,
     get_current_org_id,
+    get_db_path,
     get_default_data_mode,
     init_db,
+    is_postgres_active,
     is_vercel_runtime,
     reset_current_org_id,
     set_current_org_id,
@@ -99,6 +101,9 @@ from .schemas import (
     StreamStatus,
     StreamToggleRequest,
     StreamToggleResponse,
+    SuperAdminDirectoryResponse,
+    SuperAdminOrgEntry,
+    SuperAdminUserEntry,
     UserSummary,
 )
 from .simulator import (
@@ -147,6 +152,7 @@ _SELF_TELEMETRY_SKIP_PATHS = {
     "/api/stream/events",
     "/api/connectors/github/status",
     "/api/connectors/postgres/status",
+    "/api/superadmin/directory",
     "/docs",
     "/openapi.json",
 }
@@ -630,6 +636,105 @@ def demo_preview_endpoint() -> DashboardResponse:
         )
     finally:
         reset_current_org_id(tok)
+
+
+@app.get("/api/superadmin/directory", response_model=SuperAdminDirectoryResponse)
+def superadmin_directory_endpoint(request: Request) -> SuperAdminDirectoryResponse:
+    """
+    Protected platform-owner endpoint returning registered organizations and user emails.
+    Requires MARGIN_RADAR_SUPERADMIN_KEY via `X-Superadmin-Key` or `Authorization: Bearer`.
+    Never exposes password hashes or raw ingestion keys.
+    """
+    _ensure_runtime_ready()
+    client_ip = request.client.host if request.client else "unknown"
+    AUTH_RATE_LIMITER.check(f"superadmin:{client_ip}")
+
+    expected_key = os.environ.get("MARGIN_RADAR_SUPERADMIN_KEY", "").strip()
+    if not expected_key:
+        raise HTTPException(
+            status_code=503,
+            detail="Super-admin directory is disabled. Set MARGIN_RADAR_SUPERADMIN_KEY in environment variables.",
+        )
+
+    provided = extract_bearer_or_header(request, "x-superadmin-key")
+    if not provided or not hmac.compare_digest(hash_secret(provided), hash_secret(expected_key)):
+        raise HTTPException(status_code=401, detail="Invalid super-admin key.")
+
+    pg_active = is_postgres_active()
+    ephemeral = (not pg_active) and is_vercel_runtime()
+    storage_backend = (
+        "postgres_cloud"
+        if pg_active
+        else ("vercel_tmp_sqlite" if ephemeral else f"sqlite ({os.path.basename(get_db_path())})")
+    )
+
+    with get_connection() as conn:
+        org_rows = conn.execute(
+            """
+            SELECT org_id, org_name, environment, data_mode,
+                   ingest_api_key_hash, ingest_api_key_preview, enforce_ingest_key, created_at
+            FROM organizations
+            ORDER BY created_at DESC
+            """
+        ).fetchall()
+        user_rows = conn.execute(
+            """
+            SELECT u.user_id, u.email, u.full_name, u.org_id, o.org_name, u.role, u.created_at
+            FROM users u
+            LEFT JOIN organizations o ON o.org_id = u.org_id
+            ORDER BY u.created_at DESC
+            """
+        ).fetchall()
+        user_counts = {
+            str(r["org_id"]): int(r["cnt"])
+            for r in conn.execute("SELECT org_id, COUNT(*) AS cnt FROM users GROUP BY org_id").fetchall()
+        }
+        event_counts = {
+            str(r["org_id"]): int(r["cnt"])
+            for r in conn.execute("SELECT org_id, COUNT(*) AS cnt FROM stream_events GROUP BY org_id").fetchall()
+        }
+        ep_counts = {
+            str(r["org_id"]): int(r["cnt"])
+            for r in conn.execute("SELECT org_id, COUNT(*) AS cnt FROM monitored_endpoints GROUP BY org_id").fetchall()
+        }
+
+    orgs = [
+        SuperAdminOrgEntry(
+            org_id=str(r["org_id"]),
+            org_name=str(r["org_name"]),
+            environment=str(r["environment"]),
+            data_mode=str(r["data_mode"]),
+            ingest_api_key_configured=bool(str(r["ingest_api_key_hash"] or "").strip()),
+            masked_ingest_api_key=str(r["ingest_api_key_preview"] or "").strip() or None,
+            enforce_ingest_key=int(r["enforce_ingest_key"] or 0) == 1,
+            users_count=user_counts.get(str(r["org_id"]), 0),
+            events_count=event_counts.get(str(r["org_id"]), 0),
+            monitored_endpoints_count=ep_counts.get(str(r["org_id"]), 0),
+            created_at=str(r["created_at"]),
+        )
+        for r in org_rows
+    ]
+    users = [
+        SuperAdminUserEntry(
+            user_id=str(r["user_id"]),
+            email=str(r["email"]),
+            full_name=str(r["full_name"]),
+            org_id=str(r["org_id"]),
+            org_name=str(r["org_name"]) if r["org_name"] else None,
+            role=str(r["role"] or "owner"),
+            created_at=str(r["created_at"]),
+        )
+        for r in user_rows
+    ]
+
+    return SuperAdminDirectoryResponse(
+        storage_backend=storage_backend,
+        is_ephemeral_storage=ephemeral,
+        total_organizations=len(orgs),
+        total_users=len(users),
+        organizations=orgs,
+        users=users,
+    )
 
 
 @app.get("/api/overview", response_model=DashboardResponse, dependencies=[Depends(verify_admin_request)])

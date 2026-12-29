@@ -535,27 +535,31 @@ def inject_live_scenario(
         if scenario == "unindexed_sql_deploy":
             svc = "aws-rds-prod"
             for ts_str in window_timestamps:
-                conn.execute(
-                    """
-                    UPDATE cloud_telemetry
-                    SET cost_usd = ROUND(cost_usd + ?, 2),
-                        cpu_pct = MIN(99.2, ROUND(cpu_pct + 48.0, 1)),
-                        avg_latency_ms = ROUND(avg_latency_ms * 11.0, 1),
-                        is_injected = 1
-                    WHERE org_id = ? AND timestamp = ? AND service_name = ?
-                    """,
-                    (115.0 * severity_multiplier, target_org, ts_str, svc),
-                )
-                conn.execute(
-                    """
-                    UPDATE tenant_telemetry
-                    SET error_rate_pct = ROUND(error_rate_pct + ?, 2),
-                        p95_latency_ms = ROUND(p95_latency_ms + ?, 1),
-                        is_injected = 1
-                    WHERE org_id = ? AND timestamp = ? AND tenant_id = ?
-                    """,
-                    (6.8 * severity_multiplier, 3100.0 * severity_multiplier, target_org, ts_str, tenant["tenant_id"]),
-                )
+                for crow in conn.execute(
+                    "SELECT id, cost_usd, cpu_pct, avg_latency_ms FROM cloud_telemetry WHERE org_id = ? AND timestamp = ? AND service_name = ?",
+                    (target_org, ts_str, svc),
+                ).fetchall():
+                    conn.execute(
+                        "UPDATE cloud_telemetry SET cost_usd = ?, cpu_pct = ?, avg_latency_ms = ?, is_injected = 1 WHERE id = ?",
+                        (
+                            round(float(crow["cost_usd"]) + 115.0 * severity_multiplier, 2),
+                            min(99.2, round(float(crow["cpu_pct"]) + 48.0, 1)),
+                            round(float(crow["avg_latency_ms"]) * 11.0, 1),
+                            crow["id"],
+                        ),
+                    )
+                for trow in conn.execute(
+                    "SELECT id, error_rate_pct, p95_latency_ms FROM tenant_telemetry WHERE org_id = ? AND timestamp = ? AND tenant_id = ?",
+                    (target_org, ts_str, tenant["tenant_id"]),
+                ).fetchall():
+                    conn.execute(
+                        "UPDATE tenant_telemetry SET error_rate_pct = ?, p95_latency_ms = ?, is_injected = 1 WHERE id = ?",
+                        (
+                            round(float(trow["error_rate_pct"]) + 6.8 * severity_multiplier, 2),
+                            round(float(trow["p95_latency_ms"]) + 3100.0 * severity_multiplier, 1),
+                            trow["id"],
+                        ),
+                    )
 
             conn.execute(
                 """
@@ -608,17 +612,19 @@ def inject_live_scenario(
         elif scenario == "rogue_autoscaler_loop":
             svc = "aws-eks-workers"
             for ts_str in window_timestamps:
-                conn.execute(
-                    """
-                    UPDATE cloud_telemetry
-                    SET cost_usd = ROUND(cost_usd + ?, 2),
-                        cpu_pct = MIN(99.5, ROUND(cpu_pct + 52.0, 1)),
-                        query_count = query_count * 4,
-                        is_injected = 1
-                    WHERE org_id = ? AND timestamp = ? AND service_name = ?
-                    """,
-                    (96.0 * severity_multiplier, target_org, ts_str, svc),
-                )
+                for crow in conn.execute(
+                    "SELECT id, cost_usd, cpu_pct, query_count FROM cloud_telemetry WHERE org_id = ? AND timestamp = ? AND service_name = ?",
+                    (target_org, ts_str, svc),
+                ).fetchall():
+                    conn.execute(
+                        "UPDATE cloud_telemetry SET cost_usd = ?, cpu_pct = ?, query_count = ?, is_injected = 1 WHERE id = ?",
+                        (
+                            round(float(crow["cost_usd"]) + 96.0 * severity_multiplier, 2),
+                            min(99.5, round(float(crow["cpu_pct"]) + 52.0, 1)),
+                            int(crow["query_count"]) * 4,
+                            crow["id"],
+                        ),
+                    )
 
             conn.execute(
                 """
@@ -672,16 +678,18 @@ def inject_live_scenario(
         elif scenario == "s3_egress_leak":
             svc = "aws-s3-egress"
             for ts_str in window_timestamps:
-                conn.execute(
-                    """
-                    UPDATE cloud_telemetry
-                    SET cost_usd = ROUND(cost_usd + ?, 2),
-                        query_count = query_count * 7,
-                        is_injected = 1
-                    WHERE org_id = ? AND timestamp = ? AND service_name = ?
-                    """,
-                    (68.0 * severity_multiplier, target_org, ts_str, svc),
-                )
+                for crow in conn.execute(
+                    "SELECT id, cost_usd, query_count FROM cloud_telemetry WHERE org_id = ? AND timestamp = ? AND service_name = ?",
+                    (target_org, ts_str, svc),
+                ).fetchall():
+                    conn.execute(
+                        "UPDATE cloud_telemetry SET cost_usd = ?, query_count = ?, is_injected = 1 WHERE id = ?",
+                        (
+                            round(float(crow["cost_usd"]) + 68.0 * severity_multiplier, 2),
+                            int(crow["query_count"]) * 7,
+                            crow["id"],
+                        ),
+                    )
 
             conn.execute(
                 """
@@ -734,18 +742,20 @@ def inject_live_scenario(
         else:  # enterprise_webhook_stall
             svc = "aws-eks-workers"
             for ts_str in window_timestamps:
-                conn.execute(
-                    """
-                    UPDATE tenant_telemetry
-                    SET error_rate_pct = ROUND(error_rate_pct + ?, 2),
-                        p95_latency_ms = ROUND(p95_latency_ms + ?, 1),
-                        api_requests = CAST(api_requests * 0.42 AS INTEGER),
-                        active_seats = CAST(active_seats * 0.48 AS INTEGER),
-                        is_injected = 1
-                    WHERE org_id = ? AND timestamp = ? AND tenant_id = ?
-                    """,
-                    (9.5 * severity_multiplier, 2150.0 * severity_multiplier, target_org, ts_str, tenant["tenant_id"]),
-                )
+                for trow in conn.execute(
+                    "SELECT id, error_rate_pct, p95_latency_ms, api_requests, active_seats FROM tenant_telemetry WHERE org_id = ? AND timestamp = ? AND tenant_id = ?",
+                    (target_org, ts_str, tenant["tenant_id"]),
+                ).fetchall():
+                    conn.execute(
+                        "UPDATE tenant_telemetry SET error_rate_pct = ?, p95_latency_ms = ?, api_requests = ?, active_seats = ?, is_injected = 1 WHERE id = ?",
+                        (
+                            round(float(trow["error_rate_pct"]) + 9.5 * severity_multiplier, 2),
+                            round(float(trow["p95_latency_ms"]) + 2150.0 * severity_multiplier, 1),
+                            int(float(trow["api_requests"]) * 0.42),
+                            int(float(trow["active_seats"]) * 0.48),
+                            trow["id"],
+                        ),
+                    )
 
             conn.execute(
                 """

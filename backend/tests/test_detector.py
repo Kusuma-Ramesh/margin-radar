@@ -858,3 +858,101 @@ def test_public_multi_org_signup_login_and_isolation(temp_db: str) -> None:
 
     with contextmanager(verify_admin_request)(authed_b):
         assert get_overview().incidents == []
+
+
+def test_superadmin_directory_and_postgres_sql_translator(temp_db: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi import HTTPException
+    from starlette.requests import Request
+    from app.database import _build_ddl_script, translate_sql_for_postgres
+    from app.main import auth_register_endpoint, superadmin_directory_endpoint
+    from app.schemas import AuthRegisterRequest
+
+    # 1. Fail closed (503) when MARGIN_RADAR_SUPERADMIN_KEY is not configured
+    monkeypatch.delenv("MARGIN_RADAR_SUPERADMIN_KEY", raising=False)
+    unauth_req = Request({"type": "http", "headers": [], "client": ("10.2.0.1", 5000)})
+    with pytest.raises(HTTPException) as exc_503:
+        superadmin_directory_endpoint(unauth_req)
+    assert exc_503.value.status_code == 503
+
+    # 2. Enforce 401 on missing/wrong key once MARGIN_RADAR_SUPERADMIN_KEY is set
+    monkeypatch.setenv("MARGIN_RADAR_SUPERADMIN_KEY", "sa_master_test_secret_2026")
+    with pytest.raises(HTTPException) as exc_401:
+        superadmin_directory_endpoint(unauth_req)
+    assert exc_401.value.status_code == 401
+
+    wrong_req = Request(
+        {
+            "type": "http",
+            "headers": [(b"x-superadmin-key", b"wrong-key")],
+            "client": ("10.2.0.2", 5000),
+        }
+    )
+    with pytest.raises(HTTPException) as exc_bad:
+        superadmin_directory_endpoint(wrong_req)
+    assert exc_bad.value.status_code == 401
+
+    # 3. Register two orgs and confirm directory lists orgs + login emails without leaking hashes
+    auth_register_endpoint(
+        Request({"type": "http", "headers": [], "client": ("10.2.0.3", 5000)}),
+        AuthRegisterRequest(
+            email="founder@orbitcloud.io",
+            password="OrbitSecure#2026",
+            full_name="Maya Lin",
+            org_name="Orbit Cloud",
+            environment="production",
+        ),
+    )
+    auth_register_endpoint(
+        Request({"type": "http", "headers": [], "client": ("10.2.0.4", 5000)}),
+        AuthRegisterRequest(
+            email="ops@vectorscale.ai",
+            password="VectorSecure#2026",
+            full_name="Rohan Kapoor",
+            org_name="VectorScale",
+            environment="staging",
+        ),
+    )
+
+    good_req = Request(
+        {
+            "type": "http",
+            "headers": [(b"x-superadmin-key", b"sa_master_test_secret_2026")],
+            "client": ("10.2.0.5", 5000),
+        }
+    )
+    directory = superadmin_directory_endpoint(good_req)
+    org_names = {o.org_name for o in directory.organizations}
+    user_emails = {u.email for u in directory.users}
+    assert "Orbit Cloud" in org_names
+    assert "VectorScale" in org_names
+    assert {"founder@orbitcloud.io", "ops@vectorscale.ai"}.issubset(user_emails)
+    assert directory.total_users >= 2
+    assert "OrbitSecure#2026" not in directory.model_dump_json()
+    assert "pbkdf2_sha256" not in directory.model_dump_json()
+
+    # 4. Verify PostgreSQL DDL & SQL dialect translator
+    pg_ddl = _build_ddl_script(is_postgres=True)
+    assert "BIGSERIAL PRIMARY KEY" in pg_ddl
+    assert "DOUBLE PRECISION" in pg_ddl
+    assert "AUTOINCREMENT" not in pg_ddl
+
+    translated_q = translate_sql_for_postgres(
+        "SELECT * FROM deployments WHERE org_id = ? AND pr_title LIKE '%fix?%'",
+        has_params=True,
+    )
+    assert translated_q == "SELECT * FROM deployments WHERE org_id = %s AND pr_title LIKE '%%fix?%%'"
+
+    translated_ignore = translate_sql_for_postgres(
+        "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)",
+        has_params=True,
+    )
+    assert translated_ignore == "INSERT INTO app_settings (key, value) VALUES (%s, %s) ON CONFLICT DO NOTHING"
+
+    translated_upsert = translate_sql_for_postgres(
+        "INSERT OR REPLACE INTO deployments (org_id, commit_sha, author) VALUES (?, ?, ?)",
+        has_params=True,
+    )
+    assert translated_upsert == (
+        "INSERT INTO deployments (org_id, commit_sha, author) VALUES (%s, %s, %s) "
+        "ON CONFLICT (org_id, commit_sha) DO UPDATE SET author = excluded.author"
+    )

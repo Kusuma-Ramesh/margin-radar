@@ -20,6 +20,7 @@ from .database import (
     get_current_org_id,
     get_db_path,
     get_default_data_mode,
+    is_postgres_active,
     is_vercel_runtime,
 )
 from .schemas import (
@@ -189,8 +190,14 @@ def load_org_config(db_path: str | None = None) -> OrgConfigResponse:
 
     key_configured = bool(env_key or key_hash)
     masked = mask_api_key(env_key) if env_key else key_preview
-    ephemeral = is_vercel_runtime() and not db_path
-    storage_backend = "vercel_tmp_sqlite" if ephemeral else f"sqlite ({Path(db_path or get_db_path()).name})"
+    pg_active = is_postgres_active(db_path)
+    ephemeral = (not pg_active) and is_vercel_runtime() and not db_path
+    if pg_active:
+        storage_backend = "postgres_cloud"
+    elif ephemeral:
+        storage_backend = "vercel_tmp_sqlite"
+    else:
+        storage_backend = f"sqlite ({Path(db_path or get_db_path()).name})"
     return OrgConfigResponse(
         org_id=org_id,
         org_name=org_name,

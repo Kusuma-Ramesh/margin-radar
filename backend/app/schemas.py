@@ -277,6 +277,39 @@ class AuthLoginResponse(BaseModel):
     plaintext_api_key: Optional[str] = None
 
 
+class SuperAdminOrgEntry(BaseModel):
+    org_id: str
+    org_name: str
+    environment: str
+    data_mode: str
+    ingest_api_key_configured: bool
+    masked_ingest_api_key: Optional[str] = None
+    enforce_ingest_key: bool
+    users_count: int = 0
+    events_count: int = 0
+    monitored_endpoints_count: int = 0
+    created_at: str
+
+
+class SuperAdminUserEntry(BaseModel):
+    user_id: str
+    email: str
+    full_name: str
+    org_id: str
+    org_name: Optional[str] = None
+    role: str = "owner"
+    created_at: str
+
+
+class SuperAdminDirectoryResponse(BaseModel):
+    storage_backend: str
+    is_ephemeral_storage: bool
+    total_organizations: int
+    total_users: int
+    organizations: list[SuperAdminOrgEntry] = Field(default_factory=list)
+    users: list[SuperAdminUserEntry] = Field(default_factory=list)
+
+
 class MonitoredEndpointCreate(BaseModel):
     name: str
     url: str
