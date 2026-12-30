@@ -1019,18 +1019,25 @@ def test_persistent_org_github_connector_and_multi_org_cron_poll(
     finally:
         reset_current_org_id(tok_b)
 
+    def _run_coro_sync(coro):
+        try:
+            while True:
+                coro.send(None)
+        except StopIteration as stop:
+            return stop.value
+
     # 2. Cron auth fail-closed checks + multi-org iteration
     monkeypatch.setenv("ALLOW_PRIVATE_ENDPOINT_PROBES", "0")
     monkeypatch.setenv("CRON_SECRET", "cron_master_2026")
     bad_cron = Request({"type": "http", "headers": [(b"authorization", b"Bearer wrong")]})
     with pytest.raises(HTTPException) as bad_cron_exc:
-        asyncio.run(cron_poll_endpoint(bad_cron))
+        _run_coro_sync(cron_poll_endpoint(bad_cron))
     assert bad_cron_exc.value.status_code == 401
 
     monkeypatch.delenv("CRON_SECRET", raising=False)
     unauth_cron = Request({"type": "http", "headers": []})
     with pytest.raises(HTTPException) as unauth_cron_exc:
-        asyncio.run(cron_poll_endpoint(unauth_cron))
+        _run_coro_sync(cron_poll_endpoint(unauth_cron))
     assert unauth_cron_exc.value.status_code == 401
 
     polled_orgs: list[str] = []
@@ -1065,7 +1072,7 @@ def test_persistent_org_github_connector_and_multi_org_cron_poll(
     monkeypatch.setenv("CRON_SECRET", "cron_master_2026")
 
     good_cron = Request({"type": "http", "headers": [(b"authorization", b"Bearer cron_master_2026")]})
-    cron_res = asyncio.run(cron_poll_endpoint(good_cron))
+    cron_res = _run_coro_sync(cron_poll_endpoint(good_cron))
     assert set(polled_orgs) == {org_a, org_b}
     assert synced_repos == [(org_a, "novatech/core-api")]
     assert cron_res.status == "polled_2_orgs"
