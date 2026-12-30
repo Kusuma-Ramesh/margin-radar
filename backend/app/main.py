@@ -265,7 +265,7 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         await disconnect_postgres()
-        await disconnect_github_poller()
+        await disconnect_github_poller(cancel_only=True)
         for t in (_STARTUP_GH_TASK, _STREAM_TASK):
             if t is not None:
                 t.cancel()
@@ -1217,11 +1217,18 @@ def delete_monitored_endpoint(endpoint_id: str) -> dict[str, str]:
 
 async def _run_poll_cycle() -> EndpointProbeBatchResponse:
     _ensure_runtime_ready()
-    probed_list = await probe_all_monitored_endpoints()
-    gh_state = get_github_status()
+    org_id = get_current_org_id()
+    probed_list = await probe_all_monitored_endpoints(org_id=org_id)
+    gh_state = get_github_status(org_id=org_id)
     if gh_state.connected and gh_state.repo:
         try:
-            await sync_github_repo_commits(gh_state.repo, max_commits=5, target_service="aws-rds-prod")
+            await sync_github_repo_commits(
+                gh_state.repo,
+                max_commits=5,
+                target_service="aws-rds-prod",
+                org_id=org_id,
+                only_after_sha=gh_state.last_seen_sha,
+            )
         except Exception:
             pass
     clear_synthesis_cache()
@@ -1237,8 +1244,54 @@ async def _run_poll_cycle() -> EndpointProbeBatchResponse:
         status="polled",
         probed_count=len(probed_list),
         unhealthy_count=unhealthy,
-        endpoints=list_endpoints(),
+        endpoints=list_endpoints(org_id=org_id),
         dashboard=dashboard,
+    )
+
+
+async def _run_cron_poll_all_orgs() -> EndpointProbeBatchResponse:
+    _ensure_runtime_ready()
+    with get_connection() as conn:
+        ep_orgs = [
+            str(r["org_id"])
+            for r in conn.execute("SELECT DISTINCT org_id FROM monitored_endpoints WHERE enabled = 1").fetchall()
+        ]
+        gh_orgs = [
+            str(r["org_id"])
+            for r in conn.execute("SELECT DISTINCT org_id FROM org_github_connectors WHERE connected = 1").fetchall()
+        ]
+    target_orgs = sorted(
+        {oid for oid in (ep_orgs + gh_orgs) if oid and oid != "org_demo_preview"} or {DEFAULT_ORG_ID}
+    )
+
+    total_probed = 0
+    total_unhealthy = 0
+    last_endpoints = []
+    for oid in target_orgs:
+        tok = set_current_org_id(oid)
+        try:
+            res = await _run_poll_cycle()
+            total_probed += res.probed_count
+            total_unhealthy += res.unhealthy_count
+            last_endpoints = res.endpoints
+        finally:
+            reset_current_org_id(tok)
+
+    tok_def = set_current_org_id(target_orgs[0])
+    try:
+        dash = build_dashboard_payload(
+            synthesizer_fn=synthesize_remediation,
+            stream_status=_current_stream_status(),
+        )
+    finally:
+        reset_current_org_id(tok_def)
+
+    return EndpointProbeBatchResponse(
+        status=f"polled_{len(target_orgs)}_orgs",
+        probed_count=total_probed,
+        unhealthy_count=total_unhealthy,
+        endpoints=last_endpoints,
+        dashboard=dash,
     )
 
 
@@ -1249,9 +1302,14 @@ async def cron_poll_endpoint(request: Request) -> EndpointProbeBatchResponse:
         auth = request.headers.get("authorization", "").strip()
         if not hmac.compare_digest(auth, f"Bearer {cron_secret}"):
             raise HTTPException(status_code=401, detail="Invalid CRON_SECRET")
-    elif is_admin_auth_required():
-        verify_admin_request(request)
-    return await _run_poll_cycle()
+        return await _run_cron_poll_all_orgs()
+
+    auth_gen = verify_admin_request(request)
+    next(auth_gen)
+    try:
+        return await _run_poll_cycle()
+    finally:
+        auth_gen.close()
 
 
 @app.post("/api/connectors/poll-now", response_model=EndpointProbeBatchResponse, dependencies=[Depends(verify_admin_request)])

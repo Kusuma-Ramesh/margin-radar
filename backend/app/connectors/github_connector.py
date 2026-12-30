@@ -16,6 +16,7 @@ from ..schemas import GitHubCommitFinding, GitHubScanResponse, GitHubStatusRespo
 from ..sql_analyzer import analyze_sql_and_diff
 
 _GH_POLLER_STATE: dict[str, Any] = {
+    "org_id": None,
     "connected": False,
     "polling_active": False,
     "repo": None,
@@ -31,18 +32,92 @@ _GH_POLLER_STATE: dict[str, Any] = {
 _GH_POLLER_TASK: Optional[asyncio.Task] = None
 
 
-def get_github_status() -> GitHubStatusResponse:
+def _load_org_github_row(org_id: str, db_path: str | None = None) -> Optional[dict[str, Any]]:
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM org_github_connectors WHERE org_id = ?",
+            (org_id,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def _save_org_github_state(
+    org_id: str,
+    repo: str,
+    target_service: str = "aws-rds-prod",
+    poll_interval_sec: int = 30,
+    connected: bool = True,
+    last_seen_sha: Optional[str] = None,
+    commits_synced_total: int = 0,
+    last_poll_at: Optional[str] = None,
+    last_error: Optional[str] = None,
+    db_path: str | None = None,
+) -> None:
+    init_db(db_path)
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO org_github_connectors (
+                org_id, repo, target_service, poll_interval_sec, connected,
+                last_seen_sha, commits_synced_total, last_poll_at, last_error, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                org_id,
+                repo,
+                target_service,
+                int(poll_interval_sec),
+                1 if connected else 0,
+                last_seen_sha,
+                int(commits_synced_total),
+                last_poll_at,
+                last_error,
+                now_iso,
+            ),
+        )
+
+
+def get_github_status(
+    db_path: str | None = None,
+    org_id: Optional[str] = None,
+) -> GitHubStatusResponse:
+    target_org = org_id or get_current_org_id()
+    row = _load_org_github_row(target_org, db_path=db_path)
+    mem_matches = _GH_POLLER_STATE.get("org_id") == target_org
+    if row is not None:
+        return GitHubStatusResponse(
+            connected=bool(int(row["connected"] or 0) == 1),
+            polling_active=bool(mem_matches and _GH_POLLER_STATE["polling_active"]),
+            repo=str(row["repo"]) if row["repo"] else None,
+            token_configured=bool(
+                (mem_matches and _GH_POLLER_STATE["token"]) or os.environ.get("GITHUB_TOKEN")
+            ),
+            poll_interval_sec=int(row["poll_interval_sec"] or 30),
+            last_seen_sha=str(row["last_seen_sha"]) if row["last_seen_sha"] else None,
+            commits_synced_total=int(row["commits_synced_total"] or 0),
+            last_poll_at=str(row["last_poll_at"]) if row["last_poll_at"] else None,
+            next_poll_at=_GH_POLLER_STATE["next_poll_at"] if mem_matches else None,
+            last_error=str(row["last_error"]) if row["last_error"] else None,
+        )
+    if mem_matches:
+        return GitHubStatusResponse(
+            connected=bool(_GH_POLLER_STATE["connected"]),
+            polling_active=bool(_GH_POLLER_STATE["polling_active"]),
+            repo=_GH_POLLER_STATE["repo"],
+            token_configured=bool(_GH_POLLER_STATE["token"] or os.environ.get("GITHUB_TOKEN")),
+            poll_interval_sec=int(_GH_POLLER_STATE["poll_interval_sec"]),
+            last_seen_sha=_GH_POLLER_STATE["last_seen_sha"],
+            commits_synced_total=int(_GH_POLLER_STATE["commits_synced_total"]),
+            last_poll_at=_GH_POLLER_STATE["last_poll_at"],
+            next_poll_at=_GH_POLLER_STATE["next_poll_at"],
+            last_error=_GH_POLLER_STATE["last_error"],
+        )
     return GitHubStatusResponse(
-        connected=bool(_GH_POLLER_STATE["connected"]),
-        polling_active=bool(_GH_POLLER_STATE["polling_active"]),
-        repo=_GH_POLLER_STATE["repo"],
-        token_configured=bool(_GH_POLLER_STATE["token"] or os.environ.get("GITHUB_TOKEN")),
-        poll_interval_sec=int(_GH_POLLER_STATE["poll_interval_sec"]),
-        last_seen_sha=_GH_POLLER_STATE["last_seen_sha"],
-        commits_synced_total=int(_GH_POLLER_STATE["commits_synced_total"]),
-        last_poll_at=_GH_POLLER_STATE["last_poll_at"],
-        next_poll_at=_GH_POLLER_STATE["next_poll_at"],
-        last_error=_GH_POLLER_STATE["last_error"],
+        connected=False,
+        polling_active=False,
+        token_configured=bool(os.environ.get("GITHUB_TOKEN")),
     )
 
 
@@ -297,11 +372,15 @@ async def sync_github_repo_commits(
     target_service: str = "aws-rds-prod",
     github_token: Optional[str] = None,
     db_path: str | None = None,
+    org_id: Optional[str] = None,
+    only_after_sha: Optional[str] = None,
 ) -> GitHubScanResponse:
+    target_org = org_id or get_current_org_id()
     repo, commits, elapsed_ms = await fetch_and_analyze_commits(
         repo_input=repo_input,
         max_commits=max_commits,
         github_token=github_token,
+        only_after_sha=only_after_sha,
     )
     flagged = await asyncio.to_thread(
         persist_real_github_commits,
@@ -309,10 +388,29 @@ async def sync_github_repo_commits(
         commits,
         target_service,
         db_path,
+        target_org,
     )
-    if commits:
-        _GH_POLLER_STATE["last_seen_sha"] = commits[0].sha
-        _GH_POLLER_STATE["commits_synced_total"] = int(_GH_POLLER_STATE["commits_synced_total"]) + len(commits)
+    existing = _load_org_github_row(target_org, db_path=db_path)
+    prev_total = int(existing["commits_synced_total"] or 0) if existing else 0
+    prev_sha = (str(existing["last_seen_sha"]) if existing and existing.get("last_seen_sha") else None)
+    new_sha = commits[0].sha if commits else prev_sha
+    new_total = prev_total + len(commits)
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _save_org_github_state(
+        org_id=target_org,
+        repo=repo,
+        target_service=target_service,
+        poll_interval_sec=int(existing["poll_interval_sec"]) if existing else 30,
+        connected=True,
+        last_seen_sha=new_sha,
+        commits_synced_total=new_total,
+        last_poll_at=now_iso,
+        last_error=None,
+        db_path=db_path,
+    )
+    if _GH_POLLER_STATE.get("org_id") == target_org and commits:
+        _GH_POLLER_STATE["last_seen_sha"] = new_sha
+        _GH_POLLER_STATE["commits_synced_total"] = new_total
     return GitHubScanResponse(
         repo=repo,
         scanned_commits_count=len(commits),
@@ -323,10 +421,11 @@ async def sync_github_repo_commits(
     )
 
 
-async def _github_poller_loop(db_path: str | None = None) -> None:
-    while _GH_POLLER_STATE["polling_active"]:
+async def _github_poller_loop(db_path: str | None = None, org_id: Optional[str] = None) -> None:
+    target_org = org_id or get_current_org_id()
+    while _GH_POLLER_STATE["polling_active"] and _GH_POLLER_STATE.get("org_id") == target_org:
         await asyncio.sleep(int(_GH_POLLER_STATE["poll_interval_sec"]))
-        if not _GH_POLLER_STATE["polling_active"]:
+        if not _GH_POLLER_STATE["polling_active"] or _GH_POLLER_STATE.get("org_id") != target_org:
             break
         try:
             repo_in = str(_GH_POLLER_STATE["repo"] or "")
@@ -345,17 +444,31 @@ async def _github_poller_loop(db_path: str | None = None) -> None:
                     new_commits,
                     str(_GH_POLLER_STATE["target_service"]),
                     db_path,
+                    target_org,
                 )
                 _GH_POLLER_STATE["last_seen_sha"] = new_commits[0].sha
                 _GH_POLLER_STATE["commits_synced_total"] = (
                     int(_GH_POLLER_STATE["commits_synced_total"]) + len(new_commits)
                 )
             now_dt = datetime.now(timezone.utc)
-            _GH_POLLER_STATE["last_poll_at"] = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            _GH_POLLER_STATE["last_poll_at"] = now_iso
             _GH_POLLER_STATE["next_poll_at"] = (
                 now_dt + timedelta(seconds=int(_GH_POLLER_STATE["poll_interval_sec"]))
             ).strftime("%Y-%m-%dT%H:%M:%SZ")
             _GH_POLLER_STATE["last_error"] = None
+            _save_org_github_state(
+                org_id=target_org,
+                repo=repo,
+                target_service=str(_GH_POLLER_STATE["target_service"]),
+                poll_interval_sec=int(_GH_POLLER_STATE["poll_interval_sec"]),
+                connected=True,
+                last_seen_sha=_GH_POLLER_STATE.get("last_seen_sha"),
+                commits_synced_total=int(_GH_POLLER_STATE["commits_synced_total"]),
+                last_poll_at=now_iso,
+                last_error=None,
+                db_path=db_path,
+            )
         except Exception as exc:
             _GH_POLLER_STATE["last_error"] = str(exc)
             now_dt = datetime.now(timezone.utc)
@@ -370,11 +483,15 @@ async def connect_github_poller(
     poll_interval_sec: int = 30,
     target_service: str = "aws-rds-prod",
     db_path: str | None = None,
+    org_id: Optional[str] = None,
 ) -> tuple[GitHubStatusResponse, GitHubScanResponse]:
     global _GH_POLLER_TASK
-    await disconnect_github_poller()
+    target_org = org_id or get_current_org_id()
+    await disconnect_github_poller(org_id=target_org, db_path=db_path, cancel_only=True)
 
-    _GH_POLLER_STATE["repo"] = normalize_github_repo(repo_input)
+    clean_repo = normalize_github_repo(repo_input)
+    _GH_POLLER_STATE["org_id"] = target_org
+    _GH_POLLER_STATE["repo"] = clean_repo
     _GH_POLLER_STATE["token"] = (github_token or "").strip() or None
     _GH_POLLER_STATE["poll_interval_sec"] = poll_interval_sec
     _GH_POLLER_STATE["target_service"] = target_service
@@ -383,26 +500,54 @@ async def connect_github_poller(
     _GH_POLLER_STATE["last_error"] = None
 
     scan_res = await sync_github_repo_commits(
-        repo_input=repo_input,
+        repo_input=clean_repo,
         max_commits=10,
         target_service=target_service,
         github_token=_GH_POLLER_STATE["token"],
         db_path=db_path,
+        org_id=target_org,
     )
     now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     _GH_POLLER_STATE["connected"] = True
     _GH_POLLER_STATE["polling_active"] = True
-    _GH_POLLER_STATE["last_poll_at"] = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    _GH_POLLER_STATE["last_poll_at"] = now_iso
     _GH_POLLER_STATE["next_poll_at"] = (
         now_dt + timedelta(seconds=poll_interval_sec)
     ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _GH_POLLER_STATE["last_seen_sha"] = scan_res.commits[0].sha if scan_res.commits else None
+    _GH_POLLER_STATE["commits_synced_total"] = scan_res.scanned_commits_count
 
-    _GH_POLLER_TASK = asyncio.create_task(_github_poller_loop(db_path=db_path))
-    return get_github_status(), scan_res
+    _save_org_github_state(
+        org_id=target_org,
+        repo=clean_repo,
+        target_service=target_service,
+        poll_interval_sec=poll_interval_sec,
+        connected=True,
+        last_seen_sha=_GH_POLLER_STATE["last_seen_sha"],
+        commits_synced_total=scan_res.scanned_commits_count,
+        last_poll_at=now_iso,
+        last_error=None,
+        db_path=db_path,
+    )
+
+    _GH_POLLER_TASK = asyncio.create_task(_github_poller_loop(db_path=db_path, org_id=target_org))
+    return get_github_status(db_path=db_path, org_id=target_org), scan_res
 
 
-async def disconnect_github_poller() -> GitHubStatusResponse:
+async def disconnect_github_poller(
+    org_id: Optional[str] = None,
+    db_path: str | None = None,
+    cancel_only: bool = False,
+) -> GitHubStatusResponse:
     global _GH_POLLER_TASK
+    target_org = org_id or get_current_org_id()
+    if not cancel_only:
+        with get_connection(db_path) as conn:
+            conn.execute(
+                "UPDATE org_github_connectors SET connected = 0, updated_at = ? WHERE org_id = ?",
+                (datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), target_org),
+            )
     _GH_POLLER_STATE["polling_active"] = False
     _GH_POLLER_STATE["connected"] = False
     _GH_POLLER_STATE["next_poll_at"] = None
@@ -413,7 +558,7 @@ async def disconnect_github_poller() -> GitHubStatusResponse:
         except asyncio.CancelledError:
             pass
         _GH_POLLER_TASK = None
-    return get_github_status()
+    return get_github_status(db_path=db_path, org_id=target_org)
 
 
 def parse_github_push_payload_sync(

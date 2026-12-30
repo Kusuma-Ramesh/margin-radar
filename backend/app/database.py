@@ -28,6 +28,7 @@ _UPSERT_PK_MAP: dict[str, tuple[str, ...]] = {
     "incident_actions": ("org_id", "incident_id"),
     "connector_status": ("org_id", "connector_id"),
     "monitored_endpoints": ("endpoint_id",),
+    "org_github_connectors": ("org_id",),
 }
 
 
@@ -510,6 +511,19 @@ def _build_ddl_script(is_postgres: bool) -> str:
                 last_checked_at TEXT,
                 last_error TEXT
             );
+
+            CREATE TABLE IF NOT EXISTS org_github_connectors (
+                org_id TEXT PRIMARY KEY,
+                repo TEXT NOT NULL,
+                target_service TEXT NOT NULL DEFAULT 'aws-rds-prod',
+                poll_interval_sec INTEGER NOT NULL DEFAULT 30,
+                connected INTEGER NOT NULL DEFAULT 1,
+                last_seen_sha TEXT,
+                commits_synced_total INTEGER NOT NULL DEFAULT 0,
+                last_poll_at TEXT,
+                last_error TEXT,
+                updated_at TEXT NOT NULL
+            );
             """
 
 
@@ -708,3 +722,4 @@ def clear_all_data(
         )
         if include_endpoints:
             conn.execute("DELETE FROM monitored_endpoints WHERE org_id = ?", (target_org,))
+            conn.execute("DELETE FROM org_github_connectors WHERE org_id = ?", (target_org,))

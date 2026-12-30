@@ -956,3 +956,117 @@ def test_superadmin_directory_and_postgres_sql_translator(temp_db: str, monkeypa
         "INSERT INTO deployments (org_id, commit_sha, author) VALUES (%s, %s, %s) "
         "ON CONFLICT (org_id, commit_sha) DO UPDATE SET author = excluded.author"
     )
+
+
+def test_persistent_org_github_connector_and_multi_org_cron_poll(
+    temp_db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import HTTPException
+    from starlette.requests import Request
+    from app.connectors import github_connector
+    from app.connectors.endpoint_monitor import register_endpoint
+    from app.database import reset_current_org_id, set_current_org_id
+    from app.main import auth_register_endpoint, cron_poll_endpoint
+    from app.schemas import AuthRegisterRequest, GitHubScanResponse, MonitoredEndpointInfo
+
+    reg_a = auth_register_endpoint(
+        Request({"type": "http", "headers": [], "client": ("10.3.0.1", 5000)}),
+        AuthRegisterRequest(
+            email="lead@novatech.io",
+            password="NovaSecure#2026",
+            full_name="Samira Rao",
+            org_name="NovaTech",
+        ),
+    )
+    reg_b = auth_register_endpoint(
+        Request({"type": "http", "headers": [], "client": ("10.3.0.2", 5000)}),
+        AuthRegisterRequest(
+            email="cto@pulseops.dev",
+            password="PulseSecure#2026",
+            full_name="Devon Park",
+            org_name="PulseOps",
+        ),
+    )
+    org_a = reg_a.org_id
+    org_b = reg_b.org_id
+    assert org_a and org_b
+
+    # 1. Persist GitHub connector config for Org A and verify survival across cold-start RAM clear
+    github_connector._save_org_github_state(
+        org_id=org_a,
+        repo="novatech/core-api",
+        last_seen_sha="abc1234",
+        commits_synced_total=7,
+        db_path=temp_db,
+    )
+    github_connector._GH_POLLER_STATE["org_id"] = None
+    github_connector._GH_POLLER_STATE["connected"] = False
+    github_connector._GH_POLLER_STATE["repo"] = None
+
+    st_a = github_connector.get_github_status(db_path=temp_db, org_id=org_a)
+    st_b = github_connector.get_github_status(db_path=temp_db, org_id=org_b)
+    assert st_a.connected is True
+    assert st_a.repo == "novatech/core-api"
+    assert st_a.last_seen_sha == "abc1234"
+    assert st_a.commits_synced_total == 7
+    assert st_b.connected is False
+    assert st_b.repo is None
+
+    # Register an endpoint in Org B so both Org A & Org B are active cron targets
+    tok_b = set_current_org_id(org_b)
+    try:
+        register_endpoint("Pulse Health", "https://example.com/health", "pulse-api", db_path=temp_db)
+    finally:
+        reset_current_org_id(tok_b)
+
+    # 2. Cron auth fail-closed checks + multi-org iteration
+    monkeypatch.setenv("ALLOW_PRIVATE_ENDPOINT_PROBES", "0")
+    monkeypatch.setenv("CRON_SECRET", "cron_master_2026")
+    bad_cron = Request({"type": "http", "headers": [(b"authorization", b"Bearer wrong")]})
+    with pytest.raises(HTTPException) as bad_cron_exc:
+        asyncio.run(cron_poll_endpoint(bad_cron))
+    assert bad_cron_exc.value.status_code == 401
+
+    monkeypatch.delenv("CRON_SECRET", raising=False)
+    unauth_cron = Request({"type": "http", "headers": []})
+    with pytest.raises(HTTPException) as unauth_cron_exc:
+        asyncio.run(cron_poll_endpoint(unauth_cron))
+    assert unauth_cron_exc.value.status_code == 401
+
+    polled_orgs: list[str] = []
+    synced_repos: list[tuple[str, str]] = []
+
+    async def fake_probe_all(*, org_id=None, **kwargs):
+        active = org_id or ""
+        polled_orgs.append(active)
+        return [
+            MonitoredEndpointInfo(
+                endpoint_id=f"ep_{active}",
+                name="Health",
+                url="https://example.com/health",
+                service_name="web-api",
+                last_status_code=200,
+                last_latency_ms=85.0,
+            )
+        ]
+
+    async def fake_sync_gh(repo_input, **kwargs):
+        synced_repos.append((kwargs.get("org_id") or "", repo_input))
+        return GitHubScanResponse(
+            repo=repo_input,
+            scanned_commits_count=0,
+            flagged_commits_count=0,
+            commits=[],
+            scan_latency_ms=12.0,
+        )
+
+    monkeypatch.setattr("app.main.probe_all_monitored_endpoints", fake_probe_all)
+    monkeypatch.setattr("app.main.sync_github_repo_commits", fake_sync_gh)
+    monkeypatch.setenv("CRON_SECRET", "cron_master_2026")
+
+    good_cron = Request({"type": "http", "headers": [(b"authorization", b"Bearer cron_master_2026")]})
+    cron_res = asyncio.run(cron_poll_endpoint(good_cron))
+    assert set(polled_orgs) == {org_a, org_b}
+    assert synced_repos == [(org_a, "novatech/core-api")]
+    assert cron_res.status == "polled_2_orgs"
+    assert cron_res.probed_count == 2
